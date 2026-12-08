@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en-GB" data-theme="{{THEME}}" data-mode="{{MODE}}" data-cookie-domain="{{COOKIE_DOMAIN}}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>{{SITE}}</title>
+<meta name="ui-version" content="{{VERSION}}">
+<meta name="robots" content="noindex, nofollow">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#F4F8F6" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0b1714" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="/static/icon.svg">
+<link rel="manifest" href="/static/manifest.webmanifest">
+<link rel="preload" href="/static/fonts/recursive-latin-casl-normal.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/static/app.css?v={{BUILD}}">
+<script src="/static/app.js?v={{BUILD}}" type="module"></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to the note</a>
+<header class="topbar">
+	<button class="icon-btn only-narrow" id="navBtn" aria-label="Open the file list" aria-expanded="false" aria-controls="sidebar"><svg><use href="/static/icons.svg?v={{BUILD}}#menu"/></svg></button>
+	<a class="brand" href="/"><img src="/static/icon.svg" alt="" width="28" height="28"><span>dnaie <b>Notes</b></span></a>
+	<button class="search-trigger" id="switchBtn" aria-label="Search and jump to a note (Ctrl K)"><svg><use href="/static/icons.svg?v={{BUILD}}#search"/></svg><span class="only-wide">Search or jump to…</span><kbd class="only-wide">Ctrl K</kbd></button>
+	<nav class="top-actions" aria-label="Main">
+		<a class="icon-btn" href="/new" id="newBtn" aria-label="New note" title="New note"><svg><use href="/static/icons.svg?v={{BUILD}}#plus"/></svg></a>
+		<a class="icon-btn only-wide" href="/graph" aria-label="Link graph" title="Link graph"><svg><use href="/static/icons.svg?v={{BUILD}}#graph"/></svg></a>
+		<button class="icon-btn" id="themeBtn" aria-label="Switch light or dark" title="Light or dark"><svg><use href="/static/icons.svg?v={{BUILD}}#theme"/></svg></button>
+		<a class="icon-btn" href="/settings" aria-label="Settings" title="Settings"><svg><use href="/static/icons.svg?v={{BUILD}}#settings"/></svg></a>
+	</nav>
+</header>
+<div class="layout">
+	<aside class="sidebar" id="sidebar" aria-label="Files">
+		<div class="side-tabs" role="tablist">
+			<button role="tab" aria-selected="true" data-tab="files">Files</button>
+			<button role="tab" aria-selected="false" data-tab="recent">Recent</button>
+			<button role="tab" aria-selected="false" data-tab="tags">Tags</button>
+		</div>
+		<div class="side-body" id="sideBody"><p class="muted pad">Loading…</p></div>
+		<div class="side-foot"><a href="/graph">Graph</a><a href="/settings">Settings</a><a href="/llms.txt">llms.txt</a></div>
+	</aside>
+	<div class="scrim" id="scrim" hidden></div>
+	<main id="main" class="main" tabindex="-1"><div class="loading">Loading…</div></main>
+</div>
+<div id="modalRoot"></div>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

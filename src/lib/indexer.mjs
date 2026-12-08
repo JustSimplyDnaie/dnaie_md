@@ -1,0 +1,239 @@
+// SPDX-License-Identifier: Apache-2.0
+// Keeps the SQLite index in step with the vault (files + .manifest.json listings from the sync).
+// Incremental: only files whose size/mtime changed are re-read. Code by JustSimplyDnaie (https://dnaie.com).
+import fs from 'node:fs';
+import path from 'node:path';
+import { VAULT, config } from './config.mjs';
+import { open, tx } from './db.mjs';
+import { sha256 } from './util.mjs';
+import { splitFrontMatter, fmTags, inlineTags, wikiTargets, mdLinkTargets, firstHeading } from './markdown.mjs';
+import { isMarkdown, isTextDoc, MAX_TEXT } from './rules.mjs';
+
+// In-memory copy of the entries table: path -> entry (fm/tags/meta parsed).
+const entries = new Map();
+// Images in the vault (for ![[embeds]] and ![](relative.png)): lower-case file name -> [paths].
+const attachments = new Map();
+export const IMAGE_EXT = /\.(png|jpe?g|gif|webp|avif)$/i;
+let generation = 0;
+let resolver = null;
+
+export const gen = () => generation;
+export const all = () => entries;
+export const get = (p) => entries.get(p);
+
+function load() {
+	if (entries.size) return;
+	for (const r of open().prepare('SELECT * FROM entries').all()) entries.set(r.path, parseRow(r));
+}
+function parseRow(r) {
+	return { ...r, is_dir: !!r.is_dir, fm: JSON.parse(r.fm || '{}'), tags: JSON.parse(r.tags || '[]'), meta: JSON.parse(r.meta || '{}') };
+}
+
+function walk(dir, rel, out, manifests, ignore, images) {
+	let list;
+	try { list = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+	for (const d of list) {
+		const name = d.name;
+		if (name === '.git' || (rel === '' && name === '.notes') || ignore.has(name)) continue;
+		const r = rel ? rel + '/' + name : name;
+		const abs = path.join(dir, name);
+		if (d.isSymbolicLink()) continue;
+		if (d.isDirectory()) { walk(abs, r, out, manifests, ignore, images); continue; }
+		if (!d.isFile()) continue;
+		if (name === '.manifest.json') { manifests.push(r); continue; }
+		if (IMAGE_EXT.test(name)) { images.push(r); continue; }
+		if (!isTextDoc(name)) continue;
+		out.push(r);
+	}
+}
+
+function titleFor(rel, fm, body) {
+	const base = rel.split('/').pop();
+	if (typeof fm.title === 'string' && fm.title.trim()) return fm.title.trim().slice(0, 200);
+	const h = isMarkdown(base) ? firstHeading(body) : '';
+	if (h && !/^(claude\.md|readme)$/i.test(base.replace(/\.md$/i, ''))) return h.slice(0, 200);
+	return base.replace(/\.(md|markdown|mdx)$/i, '');
+}
+
+/** Scan the vault and bring the index up to date. Returns the number of changed entries. */
+export function update() {
+	load();
+	const db = open();
+	const files = []; const manifests = []; const images = [];
+	walk(VAULT, '', files, manifests, new Set(config().ignore || []), images);
+	attachments.clear();
+	for (const r of images) { const k = r.split('/').pop().toLowerCase(); if (!attachments.has(k)) attachments.set(k, []); attachments.get(k).push(r); }
+	const seen = new Set();
+	const changed = [];
+
+	// The sync's manifests: where copies came from, listed-only files and locked placeholders.
+	const origins = new Map(); const virtual = [];
+	for (const mf of manifests) {
+		let m;
+		try { m = JSON.parse(fs.readFileSync(path.join(VAULT, mf), 'utf8')); } catch { continue; }
+		const base = path.posix.dirname(mf);
+		for (const it of m.items || []) {
+			if (typeof it.p !== 'string' || it.p.split('/').includes('..')) continue;
+			const rel = base + '/' + it.p;
+			if (it.k === 'copy') { origins.set(rel, String(it.o || '')); continue; }
+			virtual.push({ rel, it });
+		}
+	}
+
+	for (const rel of files) {
+		seen.add(rel);
+		let st;
+		try { st = fs.statSync(path.join(VAULT, rel)); } catch { continue; }
+		const cur = entries.get(rel);
+		if (cur && cur.size === st.size && cur.mtime === Math.round(st.mtimeMs) && (cur.kind === 'note' || cur.kind === 'text')) continue;
+		if (st.size > MAX_TEXT) continue;
+		const text = fs.readFileSync(path.join(VAULT, rel), 'utf8');
+		const md = isMarkdown(rel);
+		const { fm, body } = md ? splitFrontMatter(text) : { fm: {}, body: text };
+		const tags = md ? [...new Set([...fmTags(fm), ...inlineTags(body)])] : [];
+		const meta = {};
+		if (fm.source || fm.origin) meta.origin = String(fm.origin || fm.source);
+		changed.push({
+			path: rel, kind: md ? 'note' : 'text', is_dir: false, title: titleFor(rel, fm, body), size: st.size, mtime: Math.round(st.mtimeMs),
+			hash: sha256(text).slice(0, 16), fm, tags, origin: origins.get(rel) || (typeof fm.origin === 'string' ? fm.origin : ''), meta, body,
+			links: md ? [...wikiTargets(body).map((raw) => ({ raw, kind: 'wiki' })), ...mdLinkTargets(body).map((raw) => ({ raw, kind: 'md' }))] : [],
+		});
+	}
+
+	for (const { rel, it } of virtual) {
+		if (seen.has(rel)) continue;
+		seen.add(rel);
+		const kind = it.k === 'locked' ? 'locked' : 'file';
+		const hash = `${it.s}:${it.m}:${it.n || 0}:${kind}`;
+		const cur = entries.get(rel);
+		if (cur && cur.hash === hash) continue;
+		changed.push({
+			path: rel, kind, is_dir: !!it.d, title: rel.split('/').pop(), size: it.s || 0, mtime: it.m || 0, hash,
+			fm: {}, tags: [], origin: String(it.o || ''), meta: it.n ? { count: it.n } : {}, body: '', links: [],
+		});
+	}
+
+	const removed = [...entries.keys()].filter((p) => !seen.has(p));
+	if (!changed.length && !removed.length) return 0;
+
+	tx(() => {
+		const delE = db.prepare('DELETE FROM entries WHERE path = ?');
+		const delF = db.prepare('DELETE FROM fts WHERE path = ?');
+		const delL = db.prepare('DELETE FROM links WHERE src = ?');
+		const insE = db.prepare(`INSERT INTO entries (path, kind, is_dir, title, size, mtime, hash, fm, tags, origin, meta) VALUES (?,?,?,?,?,?,?,?,?,?,?)
+			ON CONFLICT(path) DO UPDATE SET kind=excluded.kind, is_dir=excluded.is_dir, title=excluded.title, size=excluded.size, mtime=excluded.mtime,
+			hash=excluded.hash, fm=excluded.fm, tags=excluded.tags, origin=excluded.origin, meta=excluded.meta`);
+		const insF = db.prepare('INSERT INTO fts (path, title, body, tags) VALUES (?,?,?,?)');
+		const insL = db.prepare('INSERT INTO links (src, dst, raw, kind) VALUES (?,?,?,?)');
+		for (const p of removed) { delE.run(p); delF.run(p); delL.run(p); entries.delete(p); }
+		for (const e of changed) {
+			insE.run(e.path, e.kind, e.is_dir ? 1 : 0, e.title, e.size, e.mtime, e.hash, JSON.stringify(e.fm), JSON.stringify(e.tags), e.origin, JSON.stringify(e.meta));
+			delF.run(e.path); delL.run(e.path);
+			// Locked items: name and path only, never content.
+			insF.run(e.path, e.title, e.kind === 'locked' || e.kind === 'file' ? '' : e.body.slice(0, 400000), e.tags.join(' ') + ' ' + e.path.replace(/[\/._-]+/g, ' '));
+			for (const l of e.links) insL.run(e.path, null, l.raw, l.kind);
+			const { body, links, ...rest } = e;
+			entries.set(e.path, rest);
+		}
+	});
+	resolveAll();
+	generation++;
+	return changed.length + removed.length;
+}
+
+// ---- Link resolution ----
+function buildResolver() {
+	const byName = new Map();
+	for (const e of entries.values()) {
+		if (e.kind !== 'note' && e.kind !== 'text') continue;
+		const base = e.path.split('/').pop().toLowerCase();
+		for (const k of new Set([base, base.replace(/\.(md|markdown|mdx)$/, '')])) {
+			if (!byName.has(k)) byName.set(k, []);
+			byName.get(k).push(e.path);
+		}
+		const t = e.title.toLowerCase();
+		if (!byName.has('title:' + t)) byName.set('title:' + t, []);
+		byName.get('title:' + t).push(e.path);
+	}
+	return byName;
+}
+function zoneKey(p) {
+	const s = p.split('/');
+	return s[0] === 'Sources' ? s.slice(0, 2).join('/') : s[0];
+}
+
+/** [[target]] from a note -> vault path, or null. */
+export function resolveWiki(target, from) {
+	if (!resolver) resolver = buildResolver();
+	let t = String(target).replace(/\\/g, '/').replace(/^\/+/, '').trim();
+	if (!t) return null;
+	if (entries.has(t)) return t;
+	if (entries.has(t + '.md')) return t + '.md';
+	const lower = t.toLowerCase();
+	const last = lower.split('/').pop();
+	let cands = resolver.get(last) || resolver.get(last.replace(/\.(md|markdown|mdx)$/, '')) || [];
+	if (lower.includes('/')) {
+		const tail = lower.replace(/\.(md|markdown|mdx)$/, '');
+		cands = cands.filter((c) => { const lc = c.toLowerCase().replace(/\.(md|markdown|mdx)$/, ''); return lc === tail || lc.endsWith('/' + tail); });
+	}
+	if (!cands.length) cands = resolver.get('title:' + lower) || [];
+	if (!cands.length) return null;
+	if (cands.length === 1) return cands[0];
+	const fz = from ? zoneKey(from) : '';
+	const fd = from ? path.posix.dirname(from) : '';
+	return [...cands].sort((a, b) => {
+		const za = zoneKey(a) === fz ? 0 : 1, zb = zoneKey(b) === fz ? 0 : 1;
+		if (za !== zb) return za - zb;
+		const da = path.posix.dirname(a) === fd ? 0 : 1, dbb = path.posix.dirname(b) === fd ? 0 : 1;
+		if (da !== dbb) return da - dbb;
+		return a.length - b.length;
+	})[0];
+}
+
+/** [text](relative/path.md) from a note -> vault path, or null. */
+export function resolveRel(href, from) {
+	let h = href.split('#')[0];
+	try { h = decodeURIComponent(h); } catch { /* keep */ }
+	if (!h) return null;
+	const p = path.posix.normalize(path.posix.join(path.posix.dirname(from || ''), h));
+	if (p.startsWith('..') || p.startsWith('/')) return null;
+	return entries.has(p) ? p : null;
+}
+
+function resolveAll() {
+	resolver = buildResolver();
+	const db = open();
+	const rows = db.prepare('SELECT rowid, src, raw, kind FROM links').all();
+	const upd = db.prepare('UPDATE links SET dst = ? WHERE rowid = ?');
+	tx(() => { for (const r of rows) upd.run(r.kind === 'md' ? resolveRel(r.raw, r.src) : resolveWiki(r.raw, r.src), r.rowid); });
+}
+
+export function backlinkRows(p) {
+	return open().prepare('SELECT DISTINCT src FROM links WHERE dst = ? AND src != ?').all(p, p).map((r) => r.src);
+}
+export function outlinkRows(p) {
+	return open().prepare('SELECT DISTINCT dst FROM links WHERE src = ? AND dst IS NOT NULL').all(p).map((r) => r.dst);
+}
+export function allLinks() {
+	return open().prepare('SELECT DISTINCT src, dst FROM links WHERE dst IS NOT NULL AND src != dst').all();
+}
+export function bump() { generation++; }
+
+/** An image a note refers to: ![[name.png]] (by name, nearest first) or ![](relative/path.png). */
+export function resolveImage(target, from, embed) {
+	let t = String(target).split('|')[0].split('#')[0].trim();
+	try { t = decodeURIComponent(t); } catch { /* keep */ }
+	if (!t || !IMAGE_EXT.test(t) || /^[a-z][a-z0-9+.-]*:/i.test(t)) return null;
+	if (!embed || t.includes('/')) {
+		const p = embed ? path.posix.normalize(t.replace(/^\/+/, '')) : path.posix.normalize(path.posix.join(path.posix.dirname(from || ''), t));
+		if (p.startsWith('..') || p.startsWith('/')) return null;
+		const list = attachments.get(p.split('/').pop().toLowerCase()) || [];
+		if (list.includes(p)) return p;
+		if (!embed) return null;
+	}
+	const list = attachments.get(t.split('/').pop().toLowerCase()) || [];
+	if (!list.length) return null;
+	const fd = path.posix.dirname(from || '');
+	return [...list].sort((a, b) => (path.posix.dirname(a) === fd ? 0 : 1) - (path.posix.dirname(b) === fd ? 0 : 1) || a.length - b.length)[0];
+}
+export const isAttachment = (p) => (attachments.get(String(p).split('/').pop().toLowerCase()) || []).includes(p);

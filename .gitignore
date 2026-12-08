@@ -1,0 +1,5 @@
+node_modules/
+data/
+vault/
+*.tmp-*
+.DS_Store
