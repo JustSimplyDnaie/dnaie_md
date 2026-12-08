@@ -1,4 +1,4 @@
-# dnaie Notes with Docker Compose. SPDX-License-Identifier: Apache-2.0
+# dnaie_md with Docker Compose. SPDX-License-Identifier: Apache-2.0
 #   docker compose up -d && docker compose logs     (the log shows the setup link)
 # Your notes: ./vault (or change it to your existing folder, e.g. ~/Obsidian/MyVault:/vault).
 # Only this computer can reach it by default; change 127.0.0.1 to 0.0.0.0 for your network.

@@ -50,7 +50,7 @@ export async function ensureRepo() {
 	fs.mkdirSync(VAULT, { recursive: true });
 	if (!fs.existsSync(path.join(VAULT, '.git'))) {
 		await git(['init', '-q', '-b', 'main']);
-		await git(['config', 'user.name', 'dnaie Notes']);
+		await git(['config', 'user.name', 'dnaie_md']);
 		await git(['config', 'user.email', `notes@${host()}`]);
 		return 'created';
 	}
@@ -78,9 +78,21 @@ export function commitOutside() {
 		const st = await git(['status', '--porcelain']);
 		if (!st.trim()) return null;
 		await git(['add', '-A']);
-		await git(['commit', '-q', '--author', `Outside dnaie Notes <outside@${host()}>`, '-m', 'Changes made outside dnaie Notes']);
+		await git(['commit', '-q', '--author', `Outside dnaie_md <outside@${host()}>`, '-m', 'Changes made outside dnaie_md']);
 		return (await git(['rev-parse', 'HEAD'])).trim();
 	}));
+}
+
+/** Start the history again from the files as they are now (frees the space old versions use). */
+export function reset(who) {
+	if (!enabled()) return Promise.resolve(null);
+	return serial(async () => {
+		fs.rmSync(path.join(VAULT, '.git'), { recursive: true, force: true });
+		await ensureRepo();
+		await git(['add', '-A']);
+		await git(['commit', '-q', '--allow-empty', '--author', authorOf(who), '-m', 'History cleared; this is how everything looked then']);
+		return (await git(['rev-parse', 'HEAD'])).trim();
+	});
 }
 
 export async function head() {

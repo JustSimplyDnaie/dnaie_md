@@ -1,4 +1,4 @@
-# dnaie Notes in a container (built from this repository). SPDX-License-Identifier: Apache-2.0
+# dnaie_md in a container (built from this repository). SPDX-License-Identifier: Apache-2.0
 # Code by JustSimplyDnaie (https://dnaie.com).  docker compose up -d   then: docker compose logs  (for the setup link)
 FROM node:24-alpine
 RUN apk add --no-cache git tini

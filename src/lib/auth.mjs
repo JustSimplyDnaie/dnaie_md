@@ -1,16 +1,42 @@
 // SPDX-License-Identifier: Apache-2.0
-// Sign-in with a Retesseo Loop account (OpenID Connect, authorization code + PKCE), self-registration
-// with the hub, sessions, back-channel logout and API tokens. Code by JustSimplyDnaie (https://dnaie.com).
+// Who is asking: sessions, API tokens, and the four ways in (config auth.mode):
+//   none   - no sign-in: one local user (requests must use an allowed Host name, see server.mjs)
+//   local  - local accounts with passwords (lib/passwords.mjs), sessions, invite links
+//   oidc   - optional OpenID Connect sign-in (authorization code + PKCE), with self-registration at the provider
+//   hosted - one workspace of the hosted service: the router signs who is asking (x-notes-identity)
+// Code by JustSimplyDnaie (https://dnaie.com).
 //
+// OIDC details:
 // A downloaded install registers itself with the hub (RFC 7591) as a public client: no secret, PKCE S256,
 // one redirect URI (<baseUrl>/auth/callback). The hub asks each person to approve the install the first
 // time, gives it a pairwise ID per person, and lists it in their account (Apps) where they can remove it.
 // A hand-registered confidential client (secrets/oidc-client-secret) still works the same way as before.
 import crypto from 'node:crypto';
-import { config, secret, writeSecret, writeConfig, VERSION } from './config.mjs';
+import { config, secret, writeSecret, writeConfig, VERSION, authMode, WORKSPACE } from './config.mjs';
 import { open, kvGet, kvSet } from './db.mjs';
 import { sha256, rand, cookies, cookie } from './util.mjs';
-import { personViewer, anonViewer, tokenViewer } from './access.mjs';
+import { personViewer, anonViewer, tokenViewer, localViewer } from './access.mjs';
+
+// Hosted service: the router's key signs identities and internal calls. Kept out of child processes (git).
+const ROUTER_KEY = process.env.NOTES_ROUTER_KEY || '';
+delete process.env.NOTES_ROUTER_KEY;
+const hmac = (s) => crypto.createHmac('sha256', ROUTER_KEY).update(s).digest('base64url');
+const same = (a, b) => typeof a === 'string' && typeof b === 'string' && a.length === b.length && crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));
+/** A signed value from the router: header x-notes-<name> = base64url(JSON) and x-notes-<name>-sig. Must not be expired. */
+export function routerSigned(req, name) {
+	if (!ROUTER_KEY) return null;
+	const v = String(req.headers['x-notes-' + name] || ''), sig = String(req.headers['x-notes-' + name + '-sig'] || '');
+	if (!v || !same(sig, hmac(name + '|' + v))) return null;
+	let o; try { o = JSON.parse(Buffer.from(v, 'base64url').toString()); } catch { return null; }
+	if (!o || typeof o !== 'object' || !(o.exp > Date.now()) || (o.ws && o.ws !== WORKSPACE)) return null;
+	return o;
+}
+/** In 'none' mode the one local user still needs a CSRF value for changes (stable across restarts). */
+function localCsrf() {
+	let t = secret('local-csrf');
+	if (!t) { t = rand(24); writeSecret('local-csrf', t); }
+	return t;
+}
 
 const DAY = 86400000;
 const secure = () => config().baseUrl.startsWith('https://');
@@ -226,12 +252,16 @@ export function useInvite(code, uid, name) {
 }
 
 // ---- API tokens: read scopes for agents, optional write scopes (create/edit/append notes), "import" for pushes ----
-export function createToken({ name, owner, read = [''], personal = [], write = [], imports = [], days = 0 }) {
-	const id = rand(6).replace(/[-_]/g, 'x');
-	const tokenSecret = 'dnn_' + id + '_' + rand(32);
+// Token ids in a hosted workspace start with the workspace id (dnn_<ws>-<id>_<secret>), so the router
+// knows where to send them; the workspace itself still checks the secret's hash.
+export const newTokenId = () => (WORKSPACE ? WORKSPACE + '-' : '') + rand(6).replace(/[-_]/g, 'x');
+export function createToken({ name, owner, read = [''], personal = [], write = [], imports = [], days = 0, id = '', hash = '' }) {
+	if (!id) id = newTokenId();
+	const tokenSecret = hash ? '' : 'dnn_' + id + '_' + rand(32);
 	const scopes = { read, personal, write, import: imports };
+	if (WORKSPACE && Number(open().prepare('SELECT COUNT(*) AS n FROM tokens WHERE revoked = 0').get().n) >= 50) throw Object.assign(new Error('This workspace has 50 tokens; revoke some first'), { status: 409 });
 	open().prepare('INSERT INTO tokens (id, hash, name, owner, scopes, created, expires) VALUES (?,?,?,?,?,?,?)')
-		.run(id, sha256(tokenSecret), String(name).slice(0, 80), owner, JSON.stringify(scopes), Date.now(), days ? Date.now() + days * DAY : 0);
+		.run(id, hash || sha256(tokenSecret), String(name).slice(0, 80), owner, JSON.stringify(scopes), Date.now(), days ? Date.now() + days * DAY : 0);
 	return { id, token: tokenSecret, scopes };
 }
 export function listTokens(owner) {
@@ -285,6 +315,14 @@ export function viewerFor(req) {
 	const tk = tokenFrom(req);
 	if (tk === false) return { viewer: anonViewer(), badToken: true };
 	if (tk) return { viewer: tokenViewer(tk), token: tk };
+	const mode = authMode();
+	if (mode === 'hosted') {
+		const who = routerSigned(req, 'identity');
+		if (!who || typeof who.uid !== 'string' || !who.uid) return { viewer: anonViewer() };
+		const s = { id: String(who.sid || ''), uid: who.uid, name: String(who.name || ''), csrf: String(who.csrf || ''), roles: [] };
+		return { viewer: personViewer(s.uid, [], s.name), session: s };
+	}
+	if (mode === 'none') return { viewer: localViewer(), session: { id: 'local', uid: config().owner, name: '', csrf: localCsrf(), roles: [] } };
 	const s = sessionFrom(req);
 	if (s) return { viewer: personViewer(s.uid, s.roles, s.name), session: s };
 	return { viewer: anonViewer() };
@@ -294,7 +332,7 @@ export function viewerFor(req) {
 export async function pushThemeToHub(uid, theme) {
 	const o = config().oidc;
 	const sec = secret('oidc-client-secret');
-	if (!config().hubSync || !sec) return false;
+	if (authMode() !== 'oidc' || !config().hubSync || !sec) return false;
 	try {
 		await getJson(o.issuer + '/oauth/prefs', {
 			method: 'POST',

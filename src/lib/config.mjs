@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// dnaie Notes: paths and settings. Code by JustSimplyDnaie (https://dnaie.com).
+// dnaie_md: paths and settings. Code by JustSimplyDnaie (https://dnaie.com).
 // Settings live in <DATA>/config.json (merged over the defaults below); secrets in <DATA>/secrets (700).
 // Nothing in here is specific to one install: a deployment's own choices go in its config.json.
 import fs from 'node:fs';
@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const VERSION = '2026.12.7';
+export const VERSION = '2026.12.8';
 export const HOME = os.homedir();
 // NOTES_ROOT is set by app/launcher.mjs (the downloadable layout keeps data next to the app).
 export const ROOT = process.env.NOTES_ROOT || '';
@@ -18,13 +18,24 @@ export const APP_DIR = path.dirname(path.dirname(fileURLToPath(import.meta.url))
 export const INSTALL = process.env.NOTES_INSTALL || (ROOT ? 'launcher' : 'managed');
 
 export const DEFAULTS = {
-	siteName: 'dnaie Notes',
+	siteName: 'dnaie_md',
 	description: 'Markdown notes for people and AI.',
 	baseUrl: '',
 	listen: { host: '127.0.0.1', port: 8137 },
-	// Sign-in: a Retesseo Loop account. clientId comes from registering this install (setup does it);
-	// a hand-registered confidential client keeps its secret in secrets/oidc-client-secret.
-	oidc: { issuer: 'https://retesseo.com', clientId: '', scope: 'openid profile email' },
+	// Who can open it. 'none': no sign-in, one local user (the default; keep it on this computer).
+	// 'local': accounts with passwords kept by this install (scrypt hashes), added by invite link.
+	// 'oidc': sign in with an OpenID Connect provider (see oidc). 'hosted' is set by the hosted service only.
+	// '' = 'oidc' for installs that were set up with a provider before 2026.12.8, otherwise 'none'.
+	auth: { mode: '' },
+	// Optional: OpenID Connect sign-in (auth.mode 'oidc'). The install registers itself (RFC 7591) at
+	// setup, or a hand-registered confidential client keeps its secret in secrets/oidc-client-secret.
+	oidc: { issuer: '', clientId: '', scope: 'openid profile email' },
+	// Extra Host names this install answers to (besides the one in baseUrl and localhost).
+	allowedHosts: [],
+	// Image uploads from the editor (png, jpg, gif, webp, avif).
+	uploads: { maxBytes: 10 * 1024 * 1024, folder: 'Attachments' },
+	// Storage limit for the notes folder (bytes, history included; 0 = none). The hosted service sets it.
+	quotaBytes: 0,
 	// The account that owns this install (set when setup finishes). It is always an editor.
 	owner: '',
 	access: {
@@ -52,7 +63,8 @@ export const DEFAULTS = {
 	// Watch the vault folder for changes made outside the app; a full rescan runs every scanSeconds anyway.
 	watch: true,
 	scanSeconds: 60,
-	updates: { check: true, feed: 'https://md.dnaie.com/get/latest.json' },
+	// Optional: read a small signed file once a day to see whether a new version exists (off unless chosen).
+	updates: { check: false, feed: 'https://md.dnaie.com/get/latest.json' },
 	// Send the light/dark choice to the hub (/oauth/prefs). Only for hand-registered confidential clients.
 	hubSync: false,
 	// Domain for the shared light/dark cookie ('' = this host only).
@@ -86,7 +98,11 @@ export function config() {
 		const c = merge(DEFAULTS, user);
 		if (process.env.NOTES_PORT) c.listen = { ...c.listen, port: Number(process.env.NOTES_PORT) };
 		if (process.env.NOTES_LISTEN_HOST) c.listen = { ...c.listen, host: process.env.NOTES_LISTEN_HOST };
+		if (process.env.NOTES_BASE_URL) c.baseUrl = process.env.NOTES_BASE_URL;
+		if (process.env.NOTES_QUOTA_BYTES) c.quotaBytes = Number(process.env.NOTES_QUOTA_BYTES) || 0;
 		if (!c.baseUrl) c.baseUrl = `http://localhost:${c.listen.port}`;
+		// Installs set up with Retesseo sign-in before 2026.12.8 kept the issuer only as the old default.
+		if (c.oidc.clientId && !c.oidc.issuer) c.oidc = { ...c.oidc, issuer: 'https://retesseo.com' };
 		c.baseUrl = String(c.baseUrl).replace(/\/+$/, '');
 		cached = c;
 		cachedMtime = m;
@@ -101,7 +117,7 @@ export function readOwnConfig() {
 /** Merge changes into config.json (atomic write, 600). */
 export function writeConfig(changes) {
 	const next = merge(readOwnConfig(), changes);
-	if (!next._help) next._help = 'dnaie Notes settings. Most changes apply on the next request; listen, vault and history need a restart.';
+	if (!next._help) next._help = 'dnaie_md settings. Most changes apply on the next request; listen, vault and history need a restart.';
 	fs.mkdirSync(DATA, { recursive: true, mode: 0o700 });
 	const tmp = CONFIG_FILE + '.tmp-' + process.pid;
 	fs.writeFileSync(tmp, JSON.stringify(next, null, 1) + '\n', { mode: 0o600 });
@@ -130,6 +146,17 @@ export function personalZones() {
 export const ownZones = (uid) => Object.entries(personalZones()).filter(([, o]) => o === uid).map(([r]) => r);
 
 export const setupNeeded = () => !config().owner;
+
+/** How people get in: 'none' | 'local' | 'oidc' | 'hosted' (see DEFAULTS.auth). */
+export function authMode() {
+	if (process.env.NOTES_AUTH === 'hosted') return 'hosted';
+	const c = config();
+	if (['none', 'local', 'oidc'].includes(c.auth?.mode)) return c.auth.mode;
+	return c.oidc?.clientId ? 'oidc' : 'none';
+}
+// Hosted service: this process serves one workspace, behind the router (unix socket, signed identity).
+export const WORKSPACE = process.env.NOTES_WORKSPACE || '';
+export const SOCKET = process.env.NOTES_SOCKET || '';
 
 export function secret(name) {
 	try { return fs.readFileSync(path.join(SECRETS, name), 'utf8').trim(); } catch { return ''; }

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-// dnaie Notes server. Listens on config listen (127.0.0.1 by default); put your own HTTPS proxy or tunnel in
+// dnaie_md server. Listens on config listen (127.0.0.1 by default); put your own HTTPS proxy or tunnel in
 // front of it for a public address. Code by JustSimplyDnaie (https://dnaie.com).
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
-import { config, VERSION, VAULT, DATA, APP_DIR, INSTALL, ensureDirs, ownZones, setupNeeded, configFile, secret, writeConfig } from './lib/config.mjs';
+import { config, VERSION, VAULT, DATA, APP_DIR, INSTALL, ensureDirs, ownZones, setupNeeded, configFile, secret, writeConfig, authMode, WORKSPACE, SOCKET } from './lib/config.mjs';
 import { open } from './lib/db.mjs';
 import * as idx from './lib/indexer.mjs';
 import * as gitv from './lib/git.mjs';
@@ -12,7 +12,11 @@ import * as A from './lib/access.mjs';
 import * as auth from './lib/auth.mjs';
 import { renderMarkdown, renderPlain, splitFrontMatter } from './lib/markdown.mjs';
 import { redact, isMarkdown } from './lib/rules.mjs';
-import { send, json, redirect, readJson, readBody, cleanPath, vaultFile, esc, clientIp, rateLimit, httpError, sha256, cookies, slugify, cookie } from './lib/util.mjs';
+import { send, json, redirect, readJson, readBody, readRaw, cleanPath, vaultFile, esc, clientIp, rateLimit, httpError, sha256, cookies, slugify, cookie, isLoopback, rand } from './lib/util.mjs';
+import * as quota from './lib/quota.mjs';
+import * as pw from './lib/passwords.mjs';
+import { zipWriter } from './lib/zip.mjs';
+import { isTextDoc } from './lib/rules.mjs';
 import * as setup from './lib/setup.mjs';
 import * as upd from './lib/update.mjs';
 
@@ -26,8 +30,12 @@ const SHELL = fs.readFileSync(path.join(PUBLIC_DIR, 'shell.html'), 'utf8');
 const BUILD = sha256(['shell.html', 'app.js', 'app.css', 'icons.svg'].map((f) => fs.readFileSync(path.join(PUBLIC_DIR, f), 'utf8')).join('\0')).slice(0, 10);
 const UI_VERSION = `${VERSION}+${BUILD}`;
 
-const csp = () => ["default-src 'none'", "script-src 'self'", "style-src 'self'", "img-src 'self' data:", "font-src 'self'", "connect-src 'self'",
-	"manifest-src 'self'", `form-action 'self' ${new URL(config().oidc.issuer).origin}`, "frame-ancestors 'none'", "base-uri 'none'"].join('; ');
+const csp = () => {
+	const c = config();
+	const hub = authMode() === 'oidc' && c.oidc.issuer ? ' ' + new URL(c.oidc.issuer).origin : '';
+	return ["default-src 'none'", "script-src 'self'", "style-src 'self'", "img-src 'self' data:", "font-src 'self'", "connect-src 'self'",
+		"manifest-src 'self'", `form-action 'self'${hub}`, "frame-ancestors 'none'", "base-uri 'none'"].join('; ');
+};
 function baseHeaders(res, { indexable = false } = {}) {
 	res.setHeader('Content-Security-Policy', csp());
 	if (config().baseUrl.startsWith('https://')) res.setHeader('Strict-Transport-Security', 'max-age=31536000');
@@ -293,6 +301,11 @@ function llmsTxt(v) {
 // ---- Writing ----
 function checkWritablePath(p, v) {
 	if (!p || !isMarkdown(p) || !/\.md$/i.test(p)) throw httpError(400, 'Notes are .md files');
+	checkWritableAny(p, v);
+}
+/** May the viewer create or change the file at p (any kind)? */
+function checkWritableAny(p, v) {
+	if (!p) throw httpError(400, 'path required');
 	if (A.isReadOnlyArea(p)) throw httpError(403, 'This folder holds copies from elsewhere; edit them at their source');
 	const parts = p.split('/');
 	if (parts.some((s) => s.startsWith('.') || s.length > 120)) throw httpError(400, 'Folder and file names cannot start with a dot');
@@ -301,7 +314,7 @@ function checkWritablePath(p, v) {
 	if (v.kind === 'token') { if (!A.tokenCanWrite(v, p)) throw httpError(403, 'This token cannot write there'); return; }
 	// New note: editors anywhere outside Personal zones; a zone only by its owner.
 	const z = A.zoneOf(p);
-	if (z ? !(v.kind === 'person' && v.uid === z.owner && v.allowed) : !v.editor) throw httpError(403, 'You cannot create notes here');
+	if (z ? !(v.kind === 'local' || (v.kind === 'person' && v.uid === z.owner && v.allowed)) : !v.editor) throw httpError(403, 'You cannot create notes here');
 }
 
 async function saveNote(p, content, v, { baseHash, message, allowRedact }) {
@@ -317,10 +330,15 @@ async function saveNote(p, content, v, { baseHash, message, allowRedact }) {
 	if (r.count && !allowRedact) throw Object.assign(httpError(422, 'Secret-looking text found'), { extra: { secrets: r.count } });
 	const text = r.count ? r.text : content;
 	const f = vaultFile(p); if (!f) throw httpError(400, 'bad path');
-	fs.mkdirSync(path.dirname(f), { recursive: true });
-	const tmp = f + '.tmp-' + process.pid;
-	fs.writeFileSync(tmp, text);
-	fs.renameSync(tmp, f);
+	await quota.serial(() => {
+		const bytes = Buffer.byteLength(text);
+		quota.checkRoom(bytes);
+		fs.mkdirSync(path.dirname(f), { recursive: true });
+		const tmp = f + '.tmp-' + process.pid;
+		fs.writeFileSync(tmp, text);
+		fs.renameSync(tmp, f);
+		quota.added(bytes);
+	});
 	const rev = await gitv.commit([p], message || `${e ? 'Edit' : 'Create'} ${p}`, v);
 	idx.update();
 	return { path: p, hash: idx.get(p)?.hash, rev, redacted: r.count || 0 };
@@ -334,6 +352,9 @@ async function importItems(body, v) {
 	const items = Array.isArray(body.items) ? body.items : [];
 	const deleted = Array.isArray(body.deleted) ? body.deleted : [];
 	if (items.length > 200 || deleted.length > 500) throw httpError(413, 'At most 200 items (and 500 deletions) per request');
+	const incoming = items.reduce((n, it) => n + (typeof it?.markdown === 'string' ? Buffer.byteLength(it.markdown) : 0), 0);
+	quota.checkRoom(incoming);
+	quota.added(incoming);
 	const mapFile = path.join(VAULT, '.notes', `import-${src}.json`);
 	fs.mkdirSync(path.dirname(mapFile), { recursive: true });
 	let map = {};
@@ -393,7 +414,7 @@ function shell(req, res, v, status = 200) {
 }
 function page(res, status, title, bodyHtml) {
 	baseHeaders(res);
-	const html = `<!doctype html><html lang="en-GB"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${esc(title)}</title><meta name="robots" content="noindex,nofollow"><link rel="stylesheet" href="/static/app.css?v=${BUILD}"><link rel="icon" href="/static/icon.svg"></head><body class="plainpage"><main class="card-page"><a class="brand" href="/"><img src="/static/icon.svg" alt="" width="32" height="32"> dnaie Notes</a>${bodyHtml}</main></body></html>`;
+	const html = `<!doctype html><html lang="en-GB"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${esc(title)}</title><meta name="robots" content="noindex,nofollow"><link rel="stylesheet" href="/static/app.css?v=${BUILD}"><link rel="icon" href="/static/icon.svg"></head><body class="plainpage"><main class="card-page"><a class="brand" href="/"><img src="/static/icon.svg" alt="" width="32" height="32"> dnaie_md</a>${bodyHtml}</main></body></html>`;
 	send(res, status, html, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store, no-transform' });
 }
 
@@ -462,6 +483,9 @@ async function api(req, res, url, ctx) {
 	const method = req.method;
 	if (ctx.badToken) return json(res, 401, { error: 'invalid or revoked token' });
 	if (p0 === '/api/ui-version') return json(res, 200, { version: UI_VERSION });
+	const mode = authMode();
+	// A hosted workspace has exactly one person (its owner); people and install settings belong to the service.
+	if (mode === 'hosted' && /^\/api\/v1\/(people|install)(\/|$)/.test(p0)) return json(res, 404, { error: 'Not found' });
 	const publicMode = !v.allowed && v.kind === 'anon' && config().public.enabled;
 	if (!v.allowed && !publicMode) return json(res, session ? 403 : 401, { error: session ? 'Your account does not have access yet' : 'Sign in first', login: '/auth/login' });
 	// Tokens may write only through these, and only with a write scope (checked per path in saveNote).
@@ -482,9 +506,90 @@ async function api(req, res, url, ctx) {
 	switch (`${method} ${p0}`) {
 	case 'GET /api/v1/me': {
 		const c = config();
-		return json(res, 200, { kind: v.kind, uid: v.uid, name: v.name || '', editor: v.editor, team: v.team, csrf: session?.csrf, version: VERSION, personalRoots: ownZones(v.uid), owner: !!v.owner,
-			publicEnabled: !!c.public.enabled, issuer: c.oidc.issuer, siteName: c.siteName, description: c.description, history: gitv.enabled(), hubSync: !!c.hubSync && !auth.isPublicClient(),
-			hubLogout: !auth.isPublicClient(), cookieDomain: c.themeCookieDomain || '', appsUrl: auth.isPublicClient() ? `${c.oidc.issuer}/wp-login.php?action=dnaie_account&tab=apps` : '', readOnlyFolders: c.readOnlyFolders || [] });
+		const oidc = mode === 'oidc';
+		return json(res, 200, { kind: v.kind, uid: v.uid, name: v.name || '', editor: v.editor, team: v.team, csrf: session?.csrf, version: VERSION, personalRoots: ownZones(v.uid), owner: !!v.owner || v.kind === 'local',
+			mode, hosted: mode === 'hosted', workspace: WORKSPACE, people: (mode === 'local' || oidc) && !!v.owner, quota: quota.limit(), used: quota.limit() ? quota.usage() : 0,
+			exposed: mode === 'none' && (!!(req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for']) || (!isLoopback(req) && INSTALL !== 'docker')), uploads: true, export: !!session && v.editor,
+			publicEnabled: !!c.public.enabled, issuer: oidc ? c.oidc.issuer : '', siteName: c.siteName, description: c.description, history: gitv.enabled(), hubSync: oidc && !!c.hubSync && !auth.isPublicClient(),
+			hubLogout: oidc && !auth.isPublicClient(), cookieDomain: c.themeCookieDomain || '', appsUrl: oidc && auth.isPublicClient() ? `${c.oidc.issuer}/wp-login.php?action=dnaie_account&tab=apps` : '', readOnlyFolders: c.readOnlyFolders || [] });
+	}
+	case 'GET /api/v1/usage': return json(res, 200, { quota: quota.limit(), used: quota.usage(true) });
+	case 'POST /api/v1/upload': {
+		if (token || !session) throw httpError(403, 'Uploads need a signed-in person');
+		const cu = config().uploads || {};
+		const max = Math.max(1, Number(cu.maxBytes) || 10485760);
+		const m = /^(.{1,80}?)\.(png|jpe?g|gif|webp|avif)$/i.exec(String(q.get('name') || '').trim());
+		if (!m) throw httpError(415, 'Only images can be uploaded (png, jpg, gif, webp, avif)');
+		const ext = m[2].toLowerCase() === 'jpeg' ? 'jpg' : m[2].toLowerCase();
+		const dir = cleanPath(String(q.get('dir') ?? (cu.folder || 'Attachments')));
+		if (dir === null || dir.split('/').some((s) => s.startsWith('.') || s.length > 120)) throw httpError(400, 'bad folder');
+		const body = await readRaw(req, max);
+		if (!body.length) throw httpError(400, 'The file is empty');
+		const MAGIC = { png: (b) => b.length > 8 && b[0] === 0x89 && b.toString('latin1', 1, 4) === 'PNG', jpg: (b) => b.length > 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff,
+			gif: (b) => /^GIF8[79]a$/.test(b.toString('latin1', 0, 6)), webp: (b) => b.toString('latin1', 0, 4) === 'RIFF' && b.toString('latin1', 8, 12) === 'WEBP',
+			avif: (b) => b.toString('latin1', 4, 8) === 'ftyp' && /^avi[fs]$/.test(b.toString('latin1', 8, 12)) };
+		if (!MAGIC[ext](body)) throw httpError(415, `That file is not a ${ext.toUpperCase()} image`);
+		const base = slugify(m[1]).slice(0, 60) || 'image';
+		let rel = '', f = null;
+		for (let i = 1; i < 500; i++) {
+			rel = (dir ? dir + '/' : '') + base + (i > 1 ? '-' + i : '') + '.' + ext;
+			f = vaultFile(rel);
+			if (!f) throw httpError(400, 'bad path');
+			if (!fs.existsSync(f)) break;
+		}
+		checkWritableAny(rel, v);
+		await quota.serial(() => {
+			quota.checkRoom(body.length);
+			fs.mkdirSync(path.dirname(f), { recursive: true });
+			fs.writeFileSync(f, body, { flag: 'wx' });
+			quota.added(body.length);
+		});
+		await gitv.commit([rel], `Upload ${rel}`, v);
+		idx.update();
+		return json(res, 200, { path: rel, embed: `![[${rel}]]` });
+	}
+	case 'GET /api/v1/export': {
+		if (!session || !v.editor) return notFound();
+		if (!rateLimit('export:' + (session.id || v.uid), 4, 3)) throw httpError(429, 'Wait a minute before exporting again');
+		const files = [];
+		(function walk(abs, rel) {
+			let list; try { list = fs.readdirSync(abs, { withFileTypes: true }); } catch { return; }
+			for (const d of list) {
+				if (d.name.startsWith('.') || d.isSymbolicLink()) continue;
+				const r = rel ? rel + '/' + d.name : d.name;
+				if (d.isDirectory()) walk(path.join(abs, d.name), r);
+				else if (d.isFile() && !/\.tmp-\d+$/.test(d.name)) files.push(r);
+			}
+		})(VAULT, '');
+		const stamp = new Date().toISOString().slice(0, 10);
+		res.writeHead(200, { 'Content-Type': 'application/zip', 'Content-Disposition': `attachment; filename="dnaie-notes-${stamp}.zip"`, 'Cache-Control': 'no-store' });
+		const z = zipWriter((b) => res.write(b));
+		for (const r of files.sort()) {
+			const e = idx.get(r) || { path: r, kind: isMarkdown(r) ? 'note' : isTextDoc(r.split('/').pop()) ? 'text' : 'file', is_dir: false, fm: {} };
+			if (A.level(e, v) < A.READ && A.level({ ...e, kind: 'file' }, v) < A.READ) continue;
+			const f = vaultFile(r); if (!f) continue;
+			try { const st = fs.statSync(f); z.add(r, fs.readFileSync(f), st.mtimeMs); } catch { /* changed meanwhile */ }
+		}
+		z.end();
+		return res.end();
+	}
+	case 'POST /api/v1/history/clear': {
+		if (!(v.owner || v.kind === 'local') || !session) throw httpError(403, 'Only the owner can do that');
+		if (!gitv.enabled()) throw httpError(400, 'History is off here');
+		const rev = await gitv.reset(v);
+		quota.recount();
+		return json(res, 200, { ok: true, rev, used: quota.usage(true) });
+	}
+	case 'POST /api/v1/account/password': {
+		if (mode !== 'local' || !session || v.kind !== 'person') return notFound();
+		if (!rateLimit('pw:' + v.uid, 5, 5)) throw httpError(429, 'Too many tries; wait a minute');
+		const b = await readJson(req);
+		const row = open().prepare('SELECT username FROM local_users WHERE uid = ?').get(v.uid);
+		if (!row || !(await pw.verify(row.username, String(b.current || '')))) throw httpError(403, 'The current password is not right');
+		await pw.setPassword(v.uid, String(b.next || ''));
+		auth.endSessionsOf(v.uid);
+		const s = auth.createSession({ uid: v.uid, name: row.username });
+		return json(res, 200, { ok: true }, { 'Set-Cookie': s.setCookie });
 	}
 	case 'GET /api/v1/tree': {
 		const d = cleanPath(q.get('dir') || '');
@@ -568,11 +673,30 @@ async function api(req, res, url, ctx) {
 		if (!token) return notFound();
 		return json(res, 200, { id: token.id, name: token.name, scopes: token.scopes, canWrite: (token.scopes.write || []).length > 0, expires: token.expires || 0, site: config().siteName, version: VERSION });
 	}
+	case 'GET /api/v1/attachments': {
+		if (!v.editor) return notFound();
+		const items = [];
+		for (const p of idx.attachmentPaths()) {
+			if (A.level({ path: p, kind: 'file', is_dir: false, fm: {} }, v) < A.READ) continue;
+			try { const st = fs.statSync(vaultFile(p)); items.push({ path: p, size: st.size, mtime: st.mtimeMs, readOnly: A.isReadOnlyArea(p) }); } catch { /* gone */ }
+		}
+		return json(res, 200, { items: items.sort((a, b) => b.size - a.size).slice(0, 500) });
+	}
 	case 'POST /api/v1/note/delete': {
 		const b = await readJson(req); const p = cleanPath(String(b.path || ''));
+		if (p && !idx.get(p) && idx.isAttachment(p)) {
+			// An image: whoever may write there may delete it.
+			if (token) throw httpError(403, 'Tokens cannot delete images');
+			checkWritableAny(p, v);
+			if (A.level({ path: p, kind: 'file', is_dir: false, fm: {} }, v) < A.READ) throw httpError(403, 'You cannot delete this image');
+			fs.unlinkSync(vaultFile(p)); pruneEmpty(p); quota.recount();
+			const rev = await gitv.commit([p], `Delete ${p}`, v);
+			idx.update();
+			return json(res, 200, { ok: true, rev });
+		}
 		const e = p && idx.get(p);
 		if (!e || A.level(e, v) < A.WRITE) throw httpError(403, 'You cannot delete this note');
-		fs.unlinkSync(vaultFile(p)); pruneEmpty(p);
+		fs.unlinkSync(vaultFile(p)); pruneEmpty(p); quota.recount();
 		const rev = await gitv.commit([p], `Delete ${p}`, v);
 		idx.update();
 		return json(res, 200, { ok: true, rev });
@@ -621,7 +745,9 @@ async function api(req, res, url, ctx) {
 		const read = (Array.isArray(b.read) ? b.read : ['']).map((x) => (x === '' || x === '*' ? '' : cleanPath(String(x)))).filter((x) => x !== null).slice(0, 20);
 		const own = ownZones(v.uid);
 		const personal = (Array.isArray(b.personal) ? b.personal : []).filter((r) => own.includes(r));
-		const t = auth.createToken({ name: String(b.name || 'agent').slice(0, 80), owner: v.uid, read, personal, days: Math.max(0, Math.min(3650, Number(b.days) || 0)) });
+		if (!rateLimit('mktoken:' + v.uid, 10, 10)) throw httpError(429, 'Too many new tokens; wait a minute');
+		const write = (Array.isArray(b.write) ? b.write : []).map((x) => (x === '' || x === '*' ? '' : cleanPath(String(x)))).filter((x) => x !== null).slice(0, 20);
+		const t = auth.createToken({ name: String(b.name || 'agent').slice(0, 80), owner: v.uid, read, personal, write, days: Math.max(0, Math.min(3650, Number(b.days) || 0)) });
 		return json(res, 200, t);
 	}
 	case 'POST /api/v1/tokens/revoke': {
@@ -660,6 +786,7 @@ async function api(req, res, url, ctx) {
 		const uid = String(b.uid || '');
 		if (uid === config().owner) throw httpError(400, 'The owner cannot be removed');
 		const n = Number(open().prepare('DELETE FROM members WHERE uid = ?').run(uid).changes);
+		if (mode === 'local') pw.removeUser(uid);
 		auth.endSessionsOf(uid); bumpAccess();
 		return json(res, 200, { removed: n });
 	}
@@ -667,7 +794,7 @@ async function api(req, res, url, ctx) {
 	case 'GET /api/v1/install': {
 		if (!v.owner || !session) return notFound();
 		const c = config();
-		return json(res, 200, { version: VERSION, install: INSTALL, vault: VAULT, address: c.baseUrl, listen: c.listen, history: gitv.enabled(), historySetting: c.history, configFile: configFile(),
+		return json(res, 200, { version: VERSION, install: INSTALL, vault: VAULT, address: c.baseUrl, listen: c.listen, history: gitv.enabled(), historySetting: c.history, configFile: configFile(), mode,
 			hub: c.oidc.issuer, clientId: c.oidc.clientId, registered: !!secret('registration-token'), update: upd.status() });
 	}
 	case 'POST /api/v1/install/check': {
@@ -690,8 +817,72 @@ async function api(req, res, url, ctx) {
 }
 
 function notAllowedPage(res, c, name) {
-	const hub = esc(c.oidc.issuer.replace(/^https:\/\//, ''));
-	return page(res, 403, 'Not available to your account', `<h1>This ${esc(c.siteName)} isn't open to your account</h1><p>You're signed in to ${hub} as <strong>${esc(name || 'this account')}</strong>, but the owner of this install hasn't invited you. Ask them for an invite link.</p>`);
+	const hub = authMode() === 'oidc' && c.oidc.issuer ? ` to ${esc(c.oidc.issuer.replace(/^https:\/\//, ''))}` : '';
+	return page(res, 403, 'Not available to your account', `<h1>This ${esc(c.siteName)} isn't open to your account</h1><p>You're signed in${hub} as <strong>${esc(name || 'this account')}</strong>, but the owner of this install hasn't invited you. Ask them for an invite link.</p>`);
+}
+
+/**
+ * DNS rebinding guard: a web page elsewhere must not reach this install through a host name it controls.
+ * Allowed: the address in baseUrl, localhost, IP addresses, and config allowedHosts.
+ */
+function hostAllowed(req) {
+	if (authMode() === 'hosted') return true;
+	const h = String(req.headers.host || '').toLowerCase();
+	const name = h.replace(/:\d+$/, '');
+	const c = config();
+	let base = ''; try { base = new URL(c.baseUrl).hostname.toLowerCase(); } catch { /* none */ }
+	if (!h || name === base || name === 'localhost' || /^\d{1,3}(\.\d{1,3}){3}$/.test(name) || /^\[[0-9a-f:.]+\]$/.test(name)) return true;
+	return (c.allowedHosts || []).some((x) => String(x).toLowerCase() === name || String(x).toLowerCase() === h);
+}
+
+// ---- Local accounts (auth.mode 'local'): sign-in form, invite sign-up ----
+const PRE = 'notes-pre';
+function preToken(req, res) {
+	let t = cookies(req)[PRE];
+	if (!t || !/^[A-Za-z0-9_-]{20,64}$/.test(t)) { t = rand(18); res.setHeader('Set-Cookie', cookie(PRE, t, { maxAge: 3600, secure: config().baseUrl.startsWith('https://') })); }
+	return t;
+}
+function preOk(req, form) {
+	const o = req.headers.origin;
+	if (o && o !== config().baseUrl) return false;
+	const t = cookies(req)[PRE] || '', f = String(form.get('pre') || '');
+	return t.length >= 20 && t === f;
+}
+function loginForm(req, res, { next = '/', error = '', user = '' } = {}) {
+	const t = preToken(req, res);
+	return page(res, error ? 400 : 200, 'Sign in', `<h1>Sign in</h1>${error ? `<p class="err" role="alert">${esc(error)}</p>` : ''}
+	<form method="post" action="/auth/login" class="setup-form"><input type="hidden" name="pre" value="${esc(t)}"><input type="hidden" name="next" value="${esc(auth.safeNext(next))}">
+	<label for="u">User name</label><input id="u" name="username" value="${esc(user)}" autocomplete="username" required autofocus spellcheck="false" autocapitalize="none">
+	<label for="p">Password</label><input id="p" name="password" type="password" autocomplete="current-password" required>
+	<p><button class="btn primary" type="submit">Sign in</button></p></form><p class="help">Forgot it? Ask the owner of this install to invite you again.</p>`);
+}
+function inviteForm(req, res, code, inv, { error = '', user = '' } = {}) {
+	const t = preToken(req, res);
+	const c = config();
+	return page(res, error ? 400 : 200, 'You are invited', `<h1>You're invited to ${esc(c.siteName)}</h1><p>${inv.role === 'editor' ? 'You will be able to read and edit the notes here.' : 'You will be able to read the notes that are shared with the team.'} Pick a user name and a password for this install.</p>
+	${error ? `<p class="err" role="alert">${esc(error)}</p>` : ''}
+	<form method="post" action="/invite/${esc(code)}" class="setup-form"><input type="hidden" name="pre" value="${esc(t)}">
+	<label for="u">User name</label><input id="u" name="username" value="${esc(user)}" autocomplete="username" required spellcheck="false" autocapitalize="none" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{1,31}">
+	<label for="p">Password (at least 10 characters)</label><input id="p" name="password" type="password" autocomplete="new-password" minlength="10" required>
+	<label for="p2">The same password again</label><input id="p2" name="password2" type="password" autocomplete="new-password" minlength="10" required>
+	<p><button class="btn primary" type="submit">Create my account</button></p></form><p class="help">The link works once and ends ${esc(new Date(inv.expires).toLocaleDateString('en-GB'))}.</p>`);
+}
+async function localAuth(req, res, url, ip) {
+	const p = url.pathname;
+	if (p === '/auth/login' && req.method === 'GET') return loginForm(req, res, { next: url.searchParams.get('next') || '/' });
+	if (p === '/auth/login' && req.method === 'POST') {
+		const f = new URLSearchParams(await readBody(req, 8192));
+		const user = String(f.get('username') || '').trim(), next = f.get('next') || '/';
+		if (!preOk(req, f)) return loginForm(req, res, { next, user, error: 'The form expired. Try again.' });
+		if (!rateLimit('login:' + ip, 10, 5) || !rateLimit('login-u:' + user.toLowerCase(), 5, 5)) return loginForm(req, res, { next, user, error: 'Too many tries. Wait a minute.' });
+		const u = await pw.verify(user, String(f.get('password') || ''));
+		const v = u && A.personViewer(u.uid, [], u.username);
+		if (!u || !v.allowed) { console.log('local sign-in refused'); return loginForm(req, res, { next, user, error: 'That user name and password do not match.' }); }
+		const s = auth.createSession({ uid: u.uid, name: u.username });
+		open().prepare('UPDATE members SET seen = ? WHERE uid = ?').run(Date.now(), u.uid);
+		return redirect(res, auth.safeNext(next), 302, { 'Set-Cookie': [s.setCookie, cookie(PRE, '', { maxAge: 0, secure: config().baseUrl.startsWith('https://') })] });
+	}
+	return false;
 }
 
 async function handle(req, res) {
@@ -701,6 +892,9 @@ async function handle(req, res) {
 	const p = url.pathname;
 
 	if (p === '/healthz') return req.headers['cf-connecting-ip'] ? send(res, 404, 'Not found') : send(res, 200, 'ok');
+	const mode = authMode();
+	if (!hostAllowed(req)) { console.warn('refused a request for host', String(req.headers.host || '').slice(0, 80)); return send(res, 421, 'This address is not one this install answers to (see allowedHosts in config.json).', { 'Content-Type': 'text/plain' }); }
+	if (mode === 'hosted' && p.startsWith('/internal/')) return internal(req, res);
 	if (p.startsWith('/static/')) return serveStatic(req, res, p.slice(8));
 	const moved = (c.redirects || {})[p];
 	if (typeof moved === 'string' && /^(https:\/\/|\/)/.test(moved) && (req.method === 'GET' || req.method === 'HEAD')) {
@@ -724,12 +918,25 @@ async function handle(req, res) {
 	if (setupNeeded() && !p.startsWith('/auth/')) {
 		baseHeaders(res);
 		if (!rateLimit('setup:' + ip, 30, 20)) return page(res, 429, 'Slow down', '<h1>Too many tries</h1><p>Wait a minute.</p>');
-		if (p === '/setup' || p.startsWith('/setup/')) { if (await setup.handle(req, res, url, { send, redirect, build: BUILD })) return; }
+		if (p === '/setup' || p.startsWith('/setup/')) { if (await setup.handle(req, res, url, { send, redirect, build: BUILD, onDone: startVault })) return; }
 		return redirect(res, '/setup');
 	}
 	if (p === '/setup' || p.startsWith('/setup/')) return redirect(res, '/');
 
 	// ---- Sign-in ----
+	if (p.startsWith('/auth/') && mode !== 'oidc') {
+		baseHeaders(res);
+		if (mode === 'hosted') return send(res, 404, 'Not found');
+		if (p === '/auth/logout' && req.method === 'POST') {
+			const s = mode === 'local' ? auth.sessionFrom(req) : null;
+			if (s) { checkCsrf(req, s); auth.endSession(s.id); }
+			return json(res, 200, { to: mode === 'local' ? '/signed-out' : '/' }, mode === 'local' ? { 'Set-Cookie': auth.clearSessionCookie() } : {});
+		}
+		if (mode === 'none') return redirect(res, '/');
+		if (!rateLimit('auth:' + ip, 30, 15)) return page(res, 429, 'Slow down', '<h1>Too many sign-in attempts</h1><p>Wait a minute and try again.</p>');
+		if (await localAuth(req, res, url, ip) !== false) return;
+		return send(res, 404, 'Not found');
+	}
 	if (p.startsWith('/auth/')) {
 		baseHeaders(res);
 		if (!rateLimit('auth:' + ip, 20, 10)) return page(res, 429, 'Slow down', '<h1>Too many sign-in attempts</h1><p>Wait a minute and try again.</p>');
@@ -799,11 +1006,25 @@ async function handle(req, res) {
 		}
 		return send(res, 404, 'Not found');
 	}
-	if (p === '/signed-out') return page(res, 200, 'Signed out', `<h1>You're signed out</h1><p>${esc(c.siteName)} uses your Retesseo account to sign in.</p><p><a class="btn" href="/auth/login">Sign in again</a></p>`);
-	if (p.startsWith('/invite/')) {
+	if (p === '/signed-out') return page(res, 200, 'Signed out', `<h1>You're signed out</h1><p><a class="btn" href="/auth/login">Sign in again</a></p>`);
+	if (p.startsWith('/invite/') && mode !== 'hosted' && mode !== 'none') {
 		const code = p.slice(8);
 		const inv = auth.inviteFor(code);
+		if (!rateLimit('invite:' + ip, 20, 10)) return page(res, 429, 'Slow down', '<h1>Too many tries</h1><p>Wait a minute.</p>');
 		if (!inv) return page(res, 404, 'Invite not found', '<h1>This invite link has expired or was already used</h1><p>Ask the person who sent it for a new one.</p>');
+		if (mode === 'local') {
+			if (req.method !== 'POST') return inviteForm(req, res, code, inv);
+			const f = new URLSearchParams(await readBody(req, 8192));
+			const user = String(f.get('username') || '').trim();
+			if (!preOk(req, f)) return inviteForm(req, res, code, inv, { user, error: 'The form expired. Try again.' });
+			if (String(f.get('password')) !== String(f.get('password2'))) return inviteForm(req, res, code, inv, { user, error: 'The two passwords are not the same.' });
+			let uid;
+			try { uid = await pw.createUser(user, String(f.get('password') || '')); } catch (e) { return inviteForm(req, res, code, inv, { user, error: e.message }); }
+			if (!auth.useInvite(code, uid, user)) { pw.removeUser(uid); return page(res, 404, 'Invite not found', '<h1>This invite link was just used</h1>'); }
+			bumpAccess();
+			const s = auth.createSession({ uid, name: user });
+			return redirect(res, '/?welcome=1', 302, { 'Set-Cookie': s.setCookie });
+		}
 		return page(res, 200, 'You are invited', `<h1>You're invited to ${esc(c.siteName)}</h1><p>${inv.role === 'editor' ? 'You will be able to read and edit the notes here.' : 'You will be able to read the notes that are shared with the team.'}</p><p>Sign in with your Retesseo account (or make one) and approve <strong>${esc(c.siteName)}</strong> at <strong>${esc(c.baseUrl)}</strong>. It only gets your name, username and email, never your password.</p><p><a class="btn primary" href="/auth/login?invite=${encodeURIComponent(code)}">Sign in with Retesseo</a></p><p class="help">The link works once and ends ${esc(new Date(inv.expires).toLocaleDateString('en-GB'))}.</p>`);
 	}
 
@@ -832,7 +1053,7 @@ async function handle(req, res) {
 		return send(res, 200, llmsTxt(ctx.viewer), { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
 	}
 	if (req.method === 'GET' && APP_ROUTES.test(p)) {
-		if (ctx.viewer.allowed && ctx.viewer.kind === 'person') return shell(req, res, ctx.viewer);
+		if (ctx.viewer.allowed && (ctx.viewer.kind === 'person' || ctx.viewer.kind === 'local')) return shell(req, res, ctx.viewer);
 		if (ctx.session) return notAllowedPage(res, c, ctx.session.name);
 		if (c.public.enabled && p.startsWith('/n/')) return shell(req, res, ctx.viewer);
 		baseHeaders(res);
@@ -860,13 +1081,41 @@ server.headersTimeout = 20000;
 server.requestTimeout = 60000;
 server.keepAliveTimeout = 30000;
 
+// ---- Hosted service: calls from the router (signed; only over the workspace's own socket) ----
+async function internal(req, res) {
+	const o = auth.routerSigned(req, 'internal');
+	if (!o || typeof o.op !== 'string') return json(res, 403, { error: 'forbidden' });
+	const c = config();
+	switch (o.op) {
+	case 'info': return json(res, 200, { owner: c.owner, quota: quota.limit(), used: quota.usage(true), entries: idx.all().size, personalRoots: ownZones(c.owner), history: gitv.enabled(), version: VERSION });
+	case 'token': {
+		if (!/^[A-Za-z0-9-]{8,60}$/.test(String(o.id || '')) || !/^[0-9a-f]{64}$/.test(String(o.hash || ''))) return json(res, 400, { error: 'bad token' });
+		const list = (x) => (Array.isArray(x) ? x : []).map((s) => (s === '' ? '' : cleanPath(String(s)))).filter((s) => s !== null).slice(0, 20);
+		const personal = list(o.personal).filter((r) => ownZones(c.owner).some((z) => r === z || r.startsWith(z + '/')));
+		open().prepare('DELETE FROM tokens WHERE id = ?').run(o.id);
+		const t = auth.createToken({ id: o.id, hash: o.hash, name: String(o.name || 'App').slice(0, 80), owner: c.owner, read: list(o.read), personal, write: list(o.write), days: Math.min(400, Number(o.days) || 0) });
+		return json(res, 200, { id: t.id, scopes: t.scopes });
+	}
+	case 'revoke': return json(res, 200, { revoked: auth.revokeToken(String(o.id || '')) });
+	case 'tokens': return json(res, 200, { tokens: auth.listTokens().map((t) => ({ id: t.id, name: t.name, revoked: t.revoked, last_used: t.last_used })) });
+	default: return json(res, 400, { error: 'unknown op' });
+	}
+}
+
 const { host, port } = config().listen;
-server.on('error', (e) => { console.error(`cannot listen on ${host}:${port}: ${e.message}`); process.exit(e.code === 'EADDRINUSE' ? 3 : 1); });
-server.listen(port, host, () => {
+const where = SOCKET || `${host}:${port}`;
+server.on('error', (e) => { console.error(`cannot listen on ${where}: ${e.message}`); process.exit(e.code === 'EADDRINUSE' ? 3 : 1); });
+if (SOCKET) { try { fs.unlinkSync(SOCKET); } catch { /* none */ } }
+const listening = () => {
+	if (SOCKET) { try { fs.chmodSync(SOCKET, 0o600); } catch { /* ignore */ } console.log(`workspace ${WORKSPACE} ready on ${SOCKET}, ${idx.all().size} entries`); return; }
+	if (authMode() === 'none' && !['127.0.0.1', 'localhost', '::1'].includes(host)) {
+		console.warn(`\n  WARNING: dnaie_md has no sign-in (auth.mode "none") and listens on ${host}:${port}.\n  Anyone who can reach this port can read and change your notes. Use "Only this computer" in setup,\n  or switch to local accounts (auth.mode "local") before opening it to a network.\n`);
+	}
 	if (setupNeeded()) {
-		console.log(`dnaie Notes ${VERSION} is waiting to be set up.\n\n  Open this link to set it up: ${setup.setupUrl()}\n`);
-	} else console.log(`dnaie Notes ${VERSION} on http://${host}:${port} (${config().baseUrl}), vault ${VAULT}, ${idx.all().size} entries`);
-});
+		console.log(`dnaie_md ${VERSION} is waiting to be set up.\n\n  Open this link to set it up: ${setup.setupUrl()}\n`);
+	} else console.log(`dnaie_md ${VERSION} on http://${host}:${port} (${config().baseUrl}), vault ${VAULT}, ${idx.all().size} entries, sign-in: ${authMode()}`);
+};
+if (SOCKET) server.listen(SOCKET, listening); else server.listen(port, host, listening);
 
 // ---- Keeping the index in step with the folder ----
 let rescanTimer = null, outsideTimer = null;
@@ -902,11 +1151,13 @@ async function startVault() {
 	let lastHead = await gitv.head();
 	setInterval(async () => { const h = await gitv.head(); if (h !== lastHead) { lastHead = h; rescanSoon(0); } }, 15000).unref();
 	// If the address changed since this install registered, tell the hub (same app, same people).
-	auth.syncRegistration().then((d) => d && console.log('updated the sign-in address at', config().oidc.issuer)).catch((e) => console.warn('could not update the sign-in address:', e.message));
+	if (authMode() === 'oidc') auth.syncRegistration().then((d) => d && console.log('updated the sign-in address at', config().oidc.issuer)).catch((e) => console.warn('could not update the sign-in address:', e.message));
 }
 if (!setupNeeded()) await startVault();
 setInterval(() => { try { open().prepare('DELETE FROM sessions WHERE expires < ?').run(Date.now()); } catch { /* ignore */ } }, 3600000).unref();
-setTimeout(() => upd.check().catch(() => {}), 30000).unref();
-setInterval(() => upd.check().catch(() => {}), 6 * 3600000).unref();
+if (authMode() !== 'hosted') {
+	setTimeout(() => upd.check().catch(() => {}), 30000).unref();
+	setInterval(() => upd.check().catch(() => {}), 6 * 3600000).unref();
+}
 
 for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => { server.close(); process.exit(0); });

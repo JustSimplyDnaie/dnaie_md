@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-/* dnaie Notes. Colours from the dnaie.com theme. Code by JustSimplyDnaie (https://dnaie.com). */
+/* dnaie_md. Colours from the dnaie.com theme. Code by JustSimplyDnaie (https://dnaie.com). */
 @font-face { font-family: "Recursive"; src: url("/static/fonts/recursive-latin-casl-normal.woff2") format("woff2"); font-weight: 300 1000; font-display: swap; }
 
 :root {
@@ -375,3 +375,39 @@ dl.facts { display: grid; grid-template-columns: max-content 1fr; gap: 6px 16px;
 dl.facts dt { color: var(--dim); } dl.facts dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 @media (max-width: 560px) { dl.facts { grid-template-columns: 1fr; } dl.facts dd { margin-bottom: 6px; } }
 .prose img.vault-img { max-width: 100%; height: auto; border-radius: 8px; }
+
+/* ---- 2026.12.8: storage meter, warnings, hosted pages (landing, terms) ---- */
+.meter { height: 10px; border-radius: 6px; background: var(--surface-3); overflow: hidden; max-width: 420px; }
+.meter i { display: block; height: 100%; width: 0; background: var(--primary); border-radius: 6px; }
+.meter i.full { background: var(--danger); }
+.warn-banner { background: var(--danger); color: #fff; padding: 10px 16px; font-size: 14.5px; text-align: center; }
+.warnbox { border: 1px solid var(--line-2); border-left: 4px solid var(--accent); border-radius: 10px; padding: 10px 14px; background: var(--surface-2); }
+.card-page .appname { color: var(--primary); overflow-wrap: anywhere; }
+.btn.wide { width: 100%; }
+.btn.big { min-height: 48px; padding: 10px 22px; font-size: 16px; }
+.row.end { justify-content: flex-end; }
+body.landingpage, body.docpage { background: var(--bg); }
+.landing { max-width: 1040px; margin: 0 auto; padding: 0 16px 32px; }
+.lhead, .doc-page > .brand { display: flex; align-items: center; justify-content: space-between; padding: 18px 0; }
+.lhead .brand, .doc-page > .brand { display: inline-flex; align-items: center; gap: 10px; color: var(--text); text-decoration: none; font-size: 19px; }
+.hero { text-align: center; padding: 56px 0 40px; }
+.hero h1 { font-size: clamp(34px, 6vw, 56px); line-height: 1.08; margin: 0 0 18px; letter-spacing: -0.02em; }
+.hero h1 span { color: var(--link); }
+.hero .lead { max-width: 640px; margin: 0 auto 26px; font-size: 18.5px; color: var(--text-2); }
+.hero .cta { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }
+.hero .fine { color: var(--dim); font-size: 14px; margin-top: 14px; }
+.feat { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; margin: 12px 0 28px; }
+.feat > div { background: var(--surface); border: 1px solid var(--line); border-radius: 16px; padding: 20px 22px; }
+.feat h2 { font-size: 18px; margin: 0 0 8px; }
+.feat p { margin: 0; color: var(--text-2); }
+.feat code, .doc-page code { overflow-wrap: anywhere; font-size: 13.5px; }
+.selfhost { text-align: center; color: var(--dim); font-size: 14px; }
+.hfoot { display: flex; flex-wrap: wrap; gap: 8px 18px; justify-content: center; padding: 22px 0 8px; border-top: 1px solid var(--line); margin-top: 26px; font-size: 14px; color: var(--dim); }
+.hfoot a { color: var(--dim); }
+.doc-page { max-width: 760px; margin: 0 auto; padding: 0 16px 40px; }
+.doc-page h1 { font-size: clamp(28px, 5vw, 38px); margin: 18px 0 6px; }
+.doc-page h2 { font-size: 20px; margin: 28px 0 6px; }
+.doc-page p, .doc-page li { color: var(--text-2); }
+.setup-form .sub-fields { margin-top: 8px; }
+details.imgs { margin: 10px 0; }
+details.imgs summary { cursor: pointer; font-weight: 600; }

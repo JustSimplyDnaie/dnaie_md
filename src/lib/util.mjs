@@ -68,6 +68,17 @@ export function readBody(req, limit = 4 * 1024 * 1024) {
 		req.on('error', reject);
 	});
 }
+/** The body as a Buffer (for uploads). */
+export function readRaw(req, limit) {
+	return new Promise((resolve, reject) => {
+		const len = Number(req.headers['content-length'] || 0);
+		if (len > limit) { reject(Object.assign(new Error('too large'), { status: 413 })); req.resume(); return; }
+		let n = 0; const chunks = [];
+		req.on('data', (c) => { n += c.length; if (n > limit) { reject(Object.assign(new Error('too large'), { status: 413 })); req.destroy(); return; } chunks.push(c); });
+		req.on('end', () => resolve(Buffer.concat(chunks)));
+		req.on('error', reject);
+	});
+}
 export async function readJson(req, limit) {
 	const ct = String(req.headers['content-type'] || '');
 	if (!ct.startsWith('application/json')) throw Object.assign(new Error('JSON body expected'), { status: 415 });

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: Apache-2.0
-// dnaie Notes launcher (download / installer layout). Code by JustSimplyDnaie (https://dnaie.com).
+// dnaie_md launcher (download / installer layout). Code by JustSimplyDnaie (https://dnaie.com).
 //
 //   <root>/app/launcher.mjs      this file
 //   <root>/app/current.txt       the version to run, e.g. 2026.12.4
@@ -19,7 +19,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const APP = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.dirname(APP);
 const [major, minor] = process.versions.node.split('.').map(Number);
-if (major < 22 || (major === 22 && minor < 13)) { console.error(`dnaie Notes needs Node.js 22.13 or newer (24 LTS recommended); this is ${process.version}.`); process.exit(1); }
+if (major < 22 || (major === 22 && minor < 13)) { console.error(`dnaie_md needs Node.js 22.13 or newer (24 LTS recommended); this is ${process.version}.`); process.exit(1); }
 
 const env = { ...process.env, NOTES_ROOT: ROOT, NODE_ENV: 'production' };
 if (!env.NOTES_INSTALL) env.NOTES_INSTALL = 'launcher';
@@ -38,7 +38,7 @@ if (cmd === 'setup-link') {
 }
 if (cmd === 'update') {
 	const upd = await import(pathToFileURL(path.join(appDir(), 'lib', 'update.mjs')).href);
-	try { const r = await upd.apply(); console.log(r.updated ? `Updated to ${r.version}. Restart dnaie Notes to use it.` : `Already up to date (${r.version}).`); process.exit(0); } catch (e) { console.error('Update failed:', e.message); process.exit(1); }
+	try { const r = await upd.apply(); console.log(r.updated ? `Updated to ${r.version}. Restart dnaie_md to use it.` : `Already up to date (${r.version}).`); process.exit(0); } catch (e) { console.error('Update failed:', e.message); process.exit(1); }
 }
 if (cmd) { console.error('Unknown command. Use: update | version | setup-link'); process.exit(2); }
 
@@ -49,11 +49,11 @@ function run() {
 	child.on('exit', (code, sig) => {
 		child = null;
 		if (stopping) process.exit(0);
-		if (code === 75) { console.log('dnaie Notes: restarting…'); return setTimeout(run, 500); }
+		if (code === 75) { console.log('dnaie_md: restarting…'); return setTimeout(run, 500); }
 		if (code === 0 || code === 3) process.exit(code);
 		crashes = crashes.filter((t) => Date.now() - t < 60000); crashes.push(Date.now());
-		if (crashes.length > 5) { console.error('dnaie Notes keeps stopping; giving up. See the messages above.'); process.exit(1); }
-		console.error(`dnaie Notes stopped (${sig || code}); starting again in 3 s…`);
+		if (crashes.length > 5) { console.error('dnaie_md keeps stopping; giving up. See the messages above.'); process.exit(1); }
+		console.error(`dnaie_md stopped (${sig || code}); starting again in 3 s…`);
 		setTimeout(run, 3000);
 	});
 }

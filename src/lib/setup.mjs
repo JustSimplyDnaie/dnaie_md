@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
-// First-run setup: notes folder, address, history, then connect to the Retesseo hub and sign in;
-// whoever finishes the sign-in owns the install. Guarded by a one-time setup code that is printed
-// to the console (and kept in <DATA>/setup-code) so nobody else who can reach the port can claim it.
+// First-run setup: notes folder, address, history, and who can open it: no sign-in (one local user, the
+// default) or local accounts with passwords (the person finishing setup becomes the owner). Installs whose
+// config.json already says auth.mode "oidc" connect to that provider instead. Guarded by a one-time setup
+// code printed to the console (and kept in <DATA>/setup-code), so nobody else who can reach the port can claim it.
 // Plain HTML forms (the CSP allows no inline script). Code by JustSimplyDnaie (https://dnaie.com).
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { config, writeConfig, DATA, APP_DIR, VAULT, VAULT_FIXED, INSTALL, expandHome, configFile, HOME } from './config.mjs';
+import { config, writeConfig, DATA, APP_DIR, VAULT, VAULT_FIXED, INSTALL, expandHome, configFile, HOME, authMode } from './config.mjs';
+import * as pw from './passwords.mjs';
+import { createSession } from './auth.mjs';
 import { gitAvailable } from './git.mjs';
 import { registerWithHub } from './auth.mjs';
 import { esc, cookie, cookies, readBody } from './util.mjs';
@@ -52,24 +55,25 @@ function countNotes(dir, max = 5000) {
 }
 
 function layout(title, body, base) {
-	return `<!doctype html><html lang="en-GB"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${esc(title)}</title><meta name="robots" content="noindex,nofollow"><link rel="stylesheet" href="/static/app.css?v=${base}"><link rel="icon" href="/static/icon.svg"></head><body class="plainpage"><main class="card-page setup"><a class="brand" href="/setup"><img src="/static/icon.svg" alt="" width="32" height="32"> dnaie Notes</a>${body}</main></body></html>`;
+	return `<!doctype html><html lang="en-GB"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${esc(title)}</title><meta name="robots" content="noindex,nofollow"><link rel="stylesheet" href="/static/app.css?v=${base}"><link rel="icon" href="/static/icon.svg"></head><body class="plainpage"><main class="card-page setup"><a class="brand" href="/setup"><img src="/static/icon.svg" alt="" width="32" height="32"> dnaie_md</a>${body}</main></body></html>`;
 }
 
 export function page(req, res, { send, build, error = '', values = null }) {
 	const c = config();
 	const v = values || {
 		vault: VAULT_FIXED ? VAULT : (c.vault || path.join(HOME, 'Notes')), port: c.listen.port, host: c.listen.host,
-		baseUrl: c.baseUrl, name: c.siteName, history: gitAvailable() ? c.history : 'off', personal: Object.keys(c.personal || {}).length ? '1' : '1', updates: c.updates.check ? '1' : '',
+		baseUrl: c.baseUrl, name: c.siteName, history: gitAvailable() ? c.history : 'off', personal: '', updates: c.updates.check ? '1' : '', auth: 'none', user: '',
 	};
+	const oidc = authMode() === 'oidc';
 	const lan = lanAddress();
 	const docker = INSTALL === 'docker';
 	const found = fs.existsSync(expandHome(v.vault)) ? countNotes(expandHome(v.vault)) : -1;
 	const obs = fs.existsSync(path.join(expandHome(v.vault), '.obsidian'));
-	const body = `<h1>Set up dnaie Notes</h1><p class="lead">Four quick choices. Your notes stay on this computer; Retesseo is only used to sign people in.</p>
+	const body = `<h1>Set up dnaie_md</h1><p class="lead">Four quick choices. Your notes stay on this computer and nothing is sent anywhere.</p>
 	${error ? `<p class="err" role="alert">${esc(error)}</p>` : ''}
 	<form method="post" action="/setup" class="setup-form">
 	<fieldset><legend><span class="step">1</span> Your notes folder</legend>
-		<p class="help">Any folder of markdown files. An existing Obsidian vault works as it is (dnaie Notes skips <code>.obsidian</code>).</p>
+		<p class="help">Any folder of markdown files. An existing Obsidian vault works as it is (dnaie_md skips <code>.obsidian</code>).</p>
 		<label for="vault">Folder</label>
 		<input id="vault" name="vault" value="${esc(v.vault)}" ${VAULT_FIXED ? 'readonly' : ''} required spellcheck="false" autocomplete="off">
 		<p class="help">${VAULT_FIXED ? 'Set by the container (mount your folder there).' : found >= 0 ? `Found ${found}${found >= 5000 ? '+' : ''} markdown file(s)${obs ? ', an Obsidian vault' : ''}.` : 'It will be created.'}</p>
@@ -89,16 +93,25 @@ export function page(req, res, { send, build, error = '', values = null }) {
 	</fieldset>
 	<fieldset><legend><span class="step">3</span> History and privacy</legend>
 		<label class="radio"><input type="checkbox" name="history" value="git" ${v.history === 'git' ? 'checked' : ''} ${gitAvailable() ? '' : 'disabled'}> Keep every save (git history in the folder)${gitAvailable() ? '' : ' (git is not installed)'}</label>
-		<label class="radio"><input type="checkbox" name="personal" value="1" ${v.personal ? 'checked' : ''}> A <code>Personal</code> folder only I can see</label>
-		<label class="radio"><input type="checkbox" name="updates" value="1" ${v.updates ? 'checked' : ''}> Check for new versions once a day</label>
-		<p class="help">The update check reads a small file from md.dnaie.com and sends nothing about you or your notes.</p>
+		<label class="radio"><input type="checkbox" name="personal" value="1" ${v.personal ? 'checked' : ''}> A <code>Personal</code> folder only I can see (useful with other people)</label>
+		<label class="radio"><input type="checkbox" name="updates" value="1" ${v.updates ? 'checked' : ''}> Check for new versions once a day (optional)</label>
+		<p class="help">The update check reads a small signed file from md.dnaie.com and sends nothing about you or your notes. Off by default.</p>
 	</fieldset>
-	<fieldset><legend><span class="step">4</span> Sign-in with Retesseo</legend>
-		<p class="help">dnaie Notes registers this install with <strong>${esc(c.oidc.issuer.replace(/^https:\/\//, ''))}</strong> (it sends the name and address above, nothing else). Then you sign in with your Retesseo account and approve it; that account becomes the owner. You can invite other Retesseo accounts later.</p>
-	</fieldset>
-	<p><button class="btn primary" type="submit">Save and connect</button></p>
+	${oidc ? `<fieldset><legend><span class="step">4</span> Sign-in with ${esc(c.oidc.issuer.replace(/^https:\/\//, ''))}</legend>
+		<p class="help">This install is set (in config.json) to sign people in with <strong>${esc(c.oidc.issuer)}</strong>. It registers itself there (it sends the name and address above, nothing else); then you sign in and approve it, and that account becomes the owner.</p>
+	</fieldset>` : `<fieldset class="radios"><legend><span class="step">4</span> Who can open it</legend>
+		<label class="radio"><input type="radio" name="auth" value="none" ${v.auth !== 'local' ? 'checked' : ''}> <span><strong>Just me, no sign-in</strong> (best when only this computer can open it)</span></label>
+		<label class="radio"><input type="radio" name="auth" value="local" ${v.auth === 'local' ? 'checked' : ''}> <span><strong>Accounts with passwords</strong> (for a network or a public address; invite other people later)</span></label>
+		<p class="help">Without sign-in, anyone who can reach the port can read and change your notes, so keep "Only this computer" above. Passwords are stored only here, as scrypt hashes.</p>
+		<div class="sub-fields">
+		<label for="user">Your user name (accounts only)</label><input id="user" name="user" value="${esc(v.user)}" autocomplete="username" spellcheck="false" autocapitalize="none">
+		<label for="pass">Password (at least 10 characters)</label><input id="pass" name="pass" type="password" autocomplete="new-password">
+		<label for="pass2">The same password again</label><input id="pass2" name="pass2" type="password" autocomplete="new-password">
+		</div>
+	</fieldset>`}
+	<p><button class="btn primary" type="submit">${oidc ? 'Save and connect' : 'Save and open my notes'}</button></p>
 	</form>`;
-	send(res, 200, layout('Set up dnaie Notes', body, build), { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+	send(res, 200, layout('Set up dnaie_md', body, build), { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
 }
 
 /** Handle GET /setup?code=, GET /setup, POST /setup, GET /setup/connect. Returns true if handled. */
@@ -112,7 +125,7 @@ export async function handle(req, res, url, h) {
 		return true;
 	}
 	if (!hasSetupCookie(req)) {
-		send(res, 403, layout('Setup', `<h1>Finish setting up dnaie Notes</h1><p>Open the setup link the installer printed (it ends in <code>/setup?code=…</code>). Lost it? The code is in <code>${esc(path.join(DATA, 'setup-code'))}</code>.</p>`, build), { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+		send(res, 403, layout('Setup', `<h1>Finish setting up dnaie_md</h1><p>Open the setup link the installer printed (it ends in <code>/setup?code=…</code>). Lost it? The code is in <code>${esc(path.join(DATA, 'setup-code'))}</code>.</p>`, build), { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
 		return true;
 	}
 	if (p === '/setup' && req.method === 'GET') { page(req, res, h); return true; }
@@ -126,7 +139,9 @@ export async function handle(req, res, url, h) {
 		if (req.headers.origin && !/^https?:\/\/[^/]+$/.test(req.headers.origin)) return send(res, 403, 'Refused'), true;
 		const v = { vault: String(f.get('vault') || '').trim(), port: Number(f.get('port')), host: f.get('host') === '0.0.0.0' ? '0.0.0.0' : '127.0.0.1',
 			baseUrl: String(f.get('baseUrl') || '').trim().replace(/\/+$/, ''), name: String(f.get('name') || '').trim().replace(/\s+/g, ' '),
-			history: f.get('history') === 'git' ? 'git' : 'off', personal: f.get('personal') ? '1' : '', updates: f.get('updates') ? '1' : '' };
+			history: f.get('history') === 'git' ? 'git' : 'off', personal: f.get('personal') ? '1' : '', updates: f.get('updates') ? '1' : '',
+			auth: f.get('auth') === 'local' ? 'local' : 'none', user: String(f.get('user') || '').trim() };
+		const oidc = authMode() === 'oidc';
 		const fail = (error) => { page(req, res, { ...h, error, values: v }); return true; };
 		const vault = VAULT_FIXED ? VAULT : path.resolve(expandHome(v.vault));
 		if (!VAULT_FIXED && (!path.isAbsolute(expandHome(v.vault)) || vault === path.parse(vault).root)) return fail('Give the full path of a folder (for example ~/Notes).');
@@ -136,18 +151,50 @@ export async function handle(req, res, url, h) {
 		if (u.pathname !== '/' || u.search || u.hash || u.username) return fail('The address must not have a path, query or user name.');
 		if (u.protocol === 'http:' ? !localHost(u.hostname) : u.protocol !== 'https:') return fail('Use https:// for a public address; http:// only works for this computer or a private network address.');
 		if (!v.name || v.name.length > 60 || /retesseo|\bloop\b/i.test(v.name)) return fail('Pick a name of up to 60 characters (it cannot use the Retesseo or Loop names).');
-		try { fs.mkdirSync(vault, { recursive: true }); fs.accessSync(vault, fs.constants.R_OK | fs.constants.W_OK); } catch { return fail('dnaie Notes cannot write to that folder.'); }
+		if (!oidc && v.auth === 'none' && !localHost(u.hostname)) return fail('A public address needs sign-in: choose "Accounts with passwords".');
+		if (!oidc && v.auth === 'local') {
+			if (!pw.USERNAME_RE.test(v.user)) return fail('Pick a user name of 2 to 32 letters, digits, dots, dashes or underscores.');
+			if (String(f.get('pass')) !== String(f.get('pass2'))) return fail('The two passwords are not the same.');
+			const prob = pw.passwordProblem(f.get('pass'), v.user);
+			if (prob) return fail(prob);
+		}
+		try { fs.mkdirSync(vault, { recursive: true }); fs.accessSync(vault, fs.constants.R_OK | fs.constants.W_OK); } catch { return fail('dnaie_md cannot write to that folder.'); }
 		const hadGit = fs.existsSync(path.join(vault, '.git'));
 		writeConfig({
 			vault: VAULT_FIXED ? undefined : vault, listen: INSTALL === 'docker' ? undefined : { host: v.host, port: v.port }, baseUrl: u.origin, siteName: v.name,
 			history: v.history, commitExternal: v.history === 'git' && !hadGit, personal: v.personal ? { Personal: 'owner' } : {}, updates: { check: !!v.updates },
+			...(oidc ? {} : { auth: { mode: v.auth } }),
 		});
-		try { await registerWithHub({ name: v.name }); } catch (e) { return fail(`Could not register with ${config().oidc.issuer}: ${e.message}. Check the internet connection and try again.`); }
+		if (oidc) {
+			try { await registerWithHub({ name: v.name }); } catch (e) { return fail(`Could not register with ${config().oidc.issuer}: ${e.message}. Check the internet connection and try again.`); }
+		}
 		const c = config();
 		const restart = !VAULT_FIXED && vault !== STARTED.vault || c.listen.host !== STARTED.host || c.listen.port !== STARTED.port || c.history !== STARTED.history;
+		let setCookie = [];
+		if (!oidc) {
+			// Done: no provider to connect. The owner is the one local user, or the account made here.
+			let owner = 'local';
+			if (v.auth === 'local') {
+				const existing = pw.getUser(v.user);
+				owner = existing ? existing.uid : await pw.createUser(v.user, String(f.get('pass')));
+				if (existing) await pw.setPassword(owner, String(f.get('pass')));
+				setCookie = [createSession({ uid: owner, name: v.user }).setCookie];
+			}
+			writeConfig({ owner });
+			finishSetup();
+			const home = `${u.origin}/?welcome=1`;
+			if (restart) {
+				send(res, 200, layout('Restarting', `<h1>Saved. Restarting…</h1><p>dnaie_md is starting again with the new settings. This page moves on by itself; if it doesn't, open <a href="${esc(home)}">${esc(u.origin)}</a>.</p><meta http-equiv="refresh" content="4;url=${esc(home)}">`, build), { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Set-Cookie': setCookie });
+				setTimeout(() => process.exit(75), 300);
+				return true;
+			}
+			if (h.onDone) await h.onDone();
+			redirect(res, home, 302, { 'Set-Cookie': setCookie });
+			return true;
+		}
 		if (restart) {
 			const next = `${u.origin}/setup?code=${setupCode()}&then=connect`;
-			send(res, 200, layout('Restarting', `<h1>Saved. Restarting…</h1><p>dnaie Notes is starting again with the new settings. This page moves on by itself; if it doesn't, open <a href="${esc(next)}">${esc(u.origin)}/setup</a>.</p><meta http-equiv="refresh" content="4;url=${esc(next)}">`, build), { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+			send(res, 200, layout('Restarting', `<h1>Saved. Restarting…</h1><p>dnaie_md is starting again with the new settings. This page moves on by itself; if it doesn't, open <a href="${esc(next)}">${esc(u.origin)}/setup</a>.</p><meta http-equiv="refresh" content="4;url=${esc(next)}">`, build), { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
 			setTimeout(() => process.exit(75), 300);
 			return true;
 		}

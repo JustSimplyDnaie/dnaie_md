@@ -236,4 +236,5 @@ export function resolveImage(target, from, embed) {
 	const fd = path.posix.dirname(from || '');
 	return [...list].sort((a, b) => (path.posix.dirname(a) === fd ? 0 : 1) - (path.posix.dirname(b) === fd ? 0 : 1) || a.length - b.length)[0];
 }
+export const attachmentPaths = () => [...attachments.values()].flat();
 export const isAttachment = (p) => (attachments.get(String(p).split('/').pop().toLowerCase()) || []).includes(p);

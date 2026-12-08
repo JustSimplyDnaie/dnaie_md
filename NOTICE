@@ -1,8 +1,7 @@
-dnaie Notes (dnaie.md)
-Copyright 2026 JustSimplyDnaie (https://dnaie.com)
+dnaie_md — Copyright 2026 JustSimplyDnaie (https://dnaie.com)
 
 This product is licensed under the Apache License, Version 2.0 (see LICENSE).
-https://github.com/JustSimplyDnaie/dnaie.md
+https://github.com/JustSimplyDnaie/dnaie_md
 
 It includes third-party software, each under its own licence:
   markdown-it (MIT), highlight.js (BSD-3-Clause), yaml (ISC) and their dependencies (see node_modules),

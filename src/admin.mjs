@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: Apache-2.0
-// dnaie Notes admin (run as the user that runs dnaie Notes, with NOTES_DATA pointing at its data folder). Secrets are written to files (600), never printed.
+// dnaie_md admin (run as the user that runs dnaie_md, with NOTES_DATA pointing at its data folder). Secrets are written to files (600), never printed.
 //   node admin.mjs token create --name NAME [--read Notes/,Team/] [--personal Personal|Personal/Sub] [--write Team/] [--import dnai-e] [--days N] [--pickup HOURS] --out FILE
 //   node admin.mjs token list | token revoke ID
 //   node admin.mjs session create --uid UID [--name N] [--hours 1] --out FILE   (test sessions; note "test")
 //   node admin.mjs session list | session end-tests | session end-all
+//   node admin.mjs user list | user password NAME   (local accounts; the new password is read from stdin)
 //   node admin.mjs reindex
 // Code by JustSimplyDnaie (https://dnaie.com).
 import fs from 'node:fs';
@@ -12,6 +13,7 @@ import { config, ensureDirs } from './lib/config.mjs';
 import { open } from './lib/db.mjs';
 import * as auth from './lib/auth.mjs';
 import * as idx from './lib/indexer.mjs';
+import * as pw from './lib/passwords.mjs';
 
 ensureDirs();
 const [, , what, verb, ...rest] = process.argv;
@@ -51,6 +53,15 @@ if (what === 'token' && verb === 'create') {
 	console.log('ended', open().prepare("DELETE FROM sessions WHERE note = 'test'").run().changes, 'test session(s)');
 } else if (what === 'session' && verb === 'end-all') {
 	console.log('ended', open().prepare('DELETE FROM sessions').run().changes, 'session(s)');
+} else if (what === 'user' && verb === 'list') {
+	for (const u of open().prepare('SELECT username, created, last_login, disabled FROM local_users ORDER BY created').all()) console.log(u.username, u.disabled ? 'DISABLED' : '', 'created', new Date(u.created).toISOString().slice(0, 10), 'last sign-in', u.last_login ? new Date(u.last_login).toISOString().slice(0, 16) : 'never');
+} else if (what === 'user' && verb === 'password') {
+	const u = pw.getUser(rest[0]);
+	if (!u) { console.error('no such user'); process.exit(2); }
+	const chunks = []; for await (const c of process.stdin) chunks.push(c);
+	const next = Buffer.concat(chunks).toString('utf8').replace(/\r?\n$/, '');
+	try { await pw.setPassword(u.uid, next); } catch (e) { console.error(e.message); process.exit(2); }
+	console.log('ended', auth.endSessionsOf(u.uid), 'session(s); new password set for', u.username);
 } else if (what === 'reindex') {
 	console.log('changed', idx.update(), 'entries;', idx.all().size, 'in the index');
 } else {

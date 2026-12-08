@@ -1,13 +1,13 @@
 #!/bin/sh
-# dnaie Notes installer for Linux and macOS. Code by JustSimplyDnaie (https://dnaie.com).
+# dnaie_md installer for Linux and macOS. Code by JustSimplyDnaie (https://dnaie.com).
 # SPDX-License-Identifier: Apache-2.0
-# Download page and guide: https://dnaie.com/notes/
+# Download page and guide: https://dnaie.com/md/
 #
 #   curl -fsSL https://md.dnaie.com/get/install.sh | sh
 #   sh install.sh [--port 8137] [--dir ~/.dnaie-notes] [--no-service]
 #
 # What it does: uses your Node.js (22.13+) or downloads Node 24 LTS from nodejs.org into the install folder
-# (checked against nodejs.org's SHA-256 list), downloads the latest dnaie Notes release, checks its SHA-256
+# (checked against nodejs.org's SHA-256 list), downloads the latest dnaie_md release, checks its SHA-256
 # and Ed25519 signature, unpacks it to ~/.dnaie-notes, starts it as a user service (systemd on Linux,
 # launchd on macOS) and prints the setup link. Nothing needs root. Run it again to update.
 set -eu
@@ -25,7 +25,7 @@ while [ $# -gt 0 ]; do
 	esac
 done
 say() { printf '%s\n' "$*"; }
-fail() { printf 'dnaie Notes install: %s\n' "$*" >&2; exit 1; }
+fail() { printf 'dnaie_md install: %s\n' "$*" >&2; exit 1; }
 fetch() { if command -v curl >/dev/null 2>&1; then curl -fsSL --retry 2 -o "$2" "$1"; else wget -q -O "$2" "$1"; fi; }
 command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || fail "needs curl or wget"
 command -v tar >/dev/null 2>&1 || fail "needs tar"
@@ -43,7 +43,7 @@ ok_node() { "$1" -e 'const [a,b]=process.versions.node.split(".").map(Number);pr
 if [ -x "$ROOT/node/bin/node" ] && ok_node "$ROOT/node/bin/node"; then NODE="$ROOT/node/bin/node"
 elif command -v node >/dev/null 2>&1 && ok_node "$(command -v node)"; then NODE="$(command -v node)"
 else
-	case "$(uname -s)" in Linux) os=linux ;; Darwin) os=darwin ;; *) fail "unsupported system $(uname -s); see https://dnaie.com/notes/" ;; esac
+	case "$(uname -s)" in Linux) os=linux ;; Darwin) os=darwin ;; *) fail "unsupported system $(uname -s); see https://dnaie.com/md/" ;; esac
 	case "$(uname -m)" in x86_64|amd64) arch=x64 ;; aarch64|arm64) arch=arm64 ;; *) fail "unsupported CPU $(uname -m)" ;; esac
 	say "Downloading Node.js 24 LTS for $os-$arch from nodejs.org…"
 	base="https://nodejs.org/dist/latest-v24.x"
@@ -77,7 +77,7 @@ if (url.protocol !== 'https:') { console.error('download must use https'); proce
 console.log(`V=${f.version}\nURL=${url.href}\nSUM=${f.tarball.sha256}`);
 JS
 . "$TMP/release.env"
-say "Downloading dnaie Notes $V…"
+say "Downloading dnaie_md $V…"
 fetch "$URL" "$TMP/release.tar.gz"
 got="$($SHA "$TMP/release.tar.gz" | awk '{print $1}')"
 [ "$got" = "$SUM" ] || fail "download did not match the signed checksum"
@@ -100,7 +100,7 @@ if [ "$SERVICE" = 1 ] && [ "$(uname -s)" = Linux ] && command -v systemctl >/dev
 	mkdir -p "$HOME/.config/systemd/user"
 	cat > "$HOME/.config/systemd/user/dnaie-notes.service" <<UNIT
 [Unit]
-Description=dnaie Notes (self-hosted markdown notes)
+Description=dnaie_md (self-hosted markdown notes)
 After=network-online.target
 
 [Service]
@@ -140,7 +140,7 @@ PLIST
 fi
 if [ "$started" = 0 ]; then
 	say ""
-	say "dnaie Notes $V is installed in $ROOT."
+	say "dnaie_md $V is installed in $ROOT."
 	say "Start it with:  $ROOT/start.sh"
 	say "Then open the setup link it prints."
 	exit 0
@@ -148,6 +148,6 @@ fi
 i=0
 until curl -fsS "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1; do i=$((i+1)); [ $i -lt 40 ] || fail "it did not start; see the service log"; sleep 0.5; done
 say ""
-say "dnaie Notes $V is running."
+say "dnaie_md $V is running."
 link="$("$NODE" "$ROOT/app/launcher.mjs" setup-link 2>/dev/null || true)"
 case "$link" in http*) say "Open this link to set it up:  $link" ;; *) say "Open http://localhost:$PORT" ;; esac

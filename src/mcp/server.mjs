@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: Apache-2.0
-// dnaie Notes MCP server (stdio). Lets an AI agent (Claude Code, Claude Desktop, any MCP client) search, read and,
-// if its token allows, write notes in a dnaie Notes install. No dependencies; Node.js 18+.
+// dnaie_md MCP server (stdio). Lets an AI agent (Claude Code, Claude Desktop, any MCP client) search, read and,
+// if its token allows, write notes in a dnaie_md install. No dependencies; Node.js 18+.
 // Code by JustSimplyDnaie (https://dnaie.com).
 //
 //   NOTES_URL         the install, e.g. https://notes.example.com or http://localhost:8137 (default)
@@ -14,21 +14,22 @@
 import fs from 'node:fs';
 import readline from 'node:readline';
 
-const VERSION = "2026.12.7";
+const VERSION = "2026.12.8";
 const URL_ = String(process.env.NOTES_URL || 'http://localhost:8137').replace(/\/+$/, '');
 function token() {
 	if (process.env.NOTES_TOKEN) return process.env.NOTES_TOKEN.trim();
 	const f = process.env.NOTES_TOKEN_FILE;
-	if (!f) throw new Error('Set NOTES_TOKEN_FILE (or NOTES_TOKEN) for the dnaie Notes MCP server');
+	if (!f) throw new Error('Set NOTES_TOKEN_FILE (or NOTES_TOKEN) for the dnaie_md MCP server');
 	return fs.readFileSync(f.replace(/^~(?=\/)/, process.env.HOME || ''), 'utf8').trim();
 }
 
-async function call(path, { method = 'GET', body, raw = false } = {}) {
-	const r = await fetch(URL_ + path, {
-		method, headers: { Authorization: 'Bearer ' + token(), Accept: raw ? 'text/markdown' : 'application/json', 'User-Agent': `dnaie-notes-mcp/${VERSION}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
-		body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(30000),
-	});
-	const text = await r.text();
+/** The tools and JSON-RPC handling, shared by this stdio server and the hosted HTTP endpoint (md.dnaie.com/mcp).
+ *  fetchApi(path, { method, body, raw }) -> { status, ok, text }; where = the install's address (shown by "about"). */
+export function createMcp({ fetchApi, where = URL_ }) {
+async function call(path, opts = {}) {
+	const { raw = false } = opts;
+	const r = await fetchApi(path, opts);
+	const text = r.text;
 	let j = null; try { j = JSON.parse(text); } catch { /* markdown */ }
 	if (!r.ok) {
 		const msg = j?.error || text.slice(0, 200) || `HTTP ${r.status}`;
@@ -75,7 +76,7 @@ const READ_TOOLS = [
 		run: async (a) => { const r = await call('/api/v1/backlinks?' + q({ path: a.path })); return r.items.map((x) => `- ${x.title} — ${x.path}`).join('\n') || 'No backlinks this token can see.'; } },
 	{ name: 'about', description: 'What this connection can read and write (the token\'s scopes).',
 		inputSchema: { type: 'object', properties: {} },
-		run: async () => { const t = await about(); const s = t.scopes; return `Connected to ${t.site} ${t.version} at ${URL_} as token "${t.name}".\nReads: ${(s.read || []).map((x) => x || 'everything outside Personal').join(', ') || 'nothing outside Personal'}${s.personal?.length ? '; Personal: ' + s.personal.join(', ') : ''}.\nWrites: ${(s.write || []).join(', ') || 'nothing (read-only)'}.${t.expires ? `\nExpires ${when(t.expires)}.` : ''}`; } },
+		run: async () => { const t = await about(); const s = t.scopes; return `Connected to ${t.site} ${t.version} at ${where} as token "${t.name}".\nReads: ${(s.read || []).map((x) => x || 'everything outside Personal').join(', ') || 'nothing outside Personal'}${s.personal?.length ? '; Personal: ' + s.personal.join(', ') : ''}.\nWrites: ${(s.write || []).length ? s.write.map((x) => x || 'everywhere it can read').join(', ') : 'nothing (read-only)'}.${t.expires ? `\nExpires ${when(t.expires)}.` : ''}`; } },
 ];
 const WRITE_TOOLS = [
 	{ name: 'write', description: 'Create a note or replace its whole content (markdown). Only in folders this token may write. Every save is kept in the history. Pass base_hash from get when editing.',
@@ -92,29 +93,48 @@ async function tools() {
 	return canWrite ? [...READ_TOOLS, ...WRITE_TOOLS] : READ_TOOLS;
 }
 
-const send = (m) => process.stdout.write(JSON.stringify(m) + '\n');
-async function onMessage(m) {
+/** One JSON-RPC message in, the response object out (null for notifications). */
+async function handle(m) {
+	if (!m || typeof m !== 'object' || m.jsonrpc !== '2.0') return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid request' } };
 	const { id, method, params } = m;
-	const reply = (result) => id !== undefined && send({ jsonrpc: '2.0', id, result });
-	const fail = (code, message) => id !== undefined && send({ jsonrpc: '2.0', id, error: { code, message } });
+	const reply = (result) => (id !== undefined ? { jsonrpc: '2.0', id, result } : null);
+	const fail = (code, message) => (id !== undefined ? { jsonrpc: '2.0', id, error: { code, message } } : null);
 	try {
 		if (method === 'initialize') {
 			return reply({ protocolVersion: params?.protocolVersion || '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'dnaie-notes', version: VERSION },
-				instructions: 'dnaie Notes: a markdown knowledge base. Use search to find notes, get to read one, list/recent to browse. If write/append are available, keep notes in markdown, pass base_hash from get when editing, and never put secrets in notes.' });
+				instructions: 'dnaie_md: a markdown knowledge base. Use search to find notes, get to read one, list/recent to browse. If write/append are available, keep notes in markdown, pass base_hash from get when editing, and never put secrets in notes.' });
 		}
 		if (method === 'ping') return reply({});
 		if (method === 'tools/list') return reply({ tools: (await tools()).map(({ run, ...t }) => t) });
 		if (method === 'tools/call') {
 			const t = (await tools()).find((x) => x.name === params?.name);
 			if (!t) return reply({ content: [{ type: 'text', text: `Unknown or unavailable tool: ${params?.name}` }], isError: true });
-			try { return reply({ content: [{ type: 'text', text: await t.run(params.arguments || {}) }] }); } catch (e) { return reply({ content: [{ type: 'text', text: `dnaie Notes: ${e.message}` }], isError: true }); }
+			try { return reply({ content: [{ type: 'text', text: await t.run(params.arguments || {}) }] }); } catch (e) { return reply({ content: [{ type: 'text', text: `dnaie_md: ${e.message}` }], isError: true }); }
 		}
-		if (method?.startsWith('notifications/')) return;
+		if (typeof method === 'string' && method.startsWith('notifications/')) return null;
+		if (id === undefined && m.result !== undefined) return null;
 		return fail(-32601, 'Method not found');
 	} catch (e) { return fail(-32603, e.message); }
 }
-readline.createInterface({ input: process.stdin }).on('line', (line) => {
-	if (!line.trim()) return;
-	let m; try { m = JSON.parse(line); } catch { return send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }); }
-	onMessage(m);
-});
+return { handle };
+}
+
+// ---- stdio: run as a program ----
+async function apiFetch(path, { method = 'GET', body, raw = false } = {}) {
+	const r = await fetch(URL_ + path, {
+		method, headers: { Authorization: 'Bearer ' + token(), Accept: raw ? 'text/markdown' : 'application/json', 'User-Agent': `dnaie-notes-mcp/${VERSION}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
+		body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(30000),
+	});
+	return { status: r.status, ok: r.ok, text: await r.text() };
+}
+const isMain = (() => { try { return fs.realpathSync(process.argv[1] || '') === fs.realpathSync(new URL(import.meta.url).pathname); } catch { return false; } })();
+if (isMain) {
+	const mcp = createMcp({ fetchApi: apiFetch });
+	const send = (m) => process.stdout.write(JSON.stringify(m) + '\n');
+	readline.createInterface({ input: process.stdin }).on('line', async (line) => {
+		if (!line.trim()) return;
+		let m; try { m = JSON.parse(line); } catch { return send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }); }
+		const out = await mcp.handle(m);
+		if (out) send(out);
+	});
+}

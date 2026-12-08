@@ -1,6 +1,19 @@
 # Connecting AI agents (MCP)
 
-dnaie Notes ships an [MCP](https://modelcontextprotocol.io) server, `src/mcp/server.mjs` (in a download:
+**Hosted dnaie_md (md.dnaie.com):** no token to copy. Run
+
+```sh
+claude mcp add --transport http dnaie-notes https://md.dnaie.com/mcp
+```
+
+then `/mcp` in Claude Code (or `claude mcp login dnaie-notes`). Your browser opens; sign in with your dnaie.com or
+Retesseo Loop account and choose read-only or read and write. It is a standard remote MCP server (Streamable
+HTTP, OAuth 2.1 with PKCE and dynamic client registration), so other MCP apps connect the same way. Remove an
+app any time in Settings → Connected apps.
+
+**Self-hosted:** use the stdio server and an agent token, as below.
+
+dnaie_md ships an [MCP](https://modelcontextprotocol.io) server, `src/mcp/server.mjs` (in a download:
 `app/<version>/mcp/server.mjs`, or fetch it alone from <https://md.dnaie.com/get/mcp/server.mjs>). It is one
 file with no dependencies (Node.js 18+) and talks to your install over its API with an agent token.
 

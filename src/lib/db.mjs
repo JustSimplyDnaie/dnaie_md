@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// SQLite (node:sqlite, FTS5): index, sessions, tokens, preferences, members, invites. Code by JustSimplyDnaie (https://dnaie.com).
+// SQLite (node:sqlite, FTS5): index, sessions, tokens, preferences, members, invites, local accounts. Code by JustSimplyDnaie (https://dnaie.com).
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -59,6 +59,10 @@ export function open() {
 	CREATE TABLE IF NOT EXISTS kv ( k TEXT PRIMARY KEY, v TEXT NOT NULL );
 	CREATE TABLE IF NOT EXISTS members (
 		uid TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', role TEXT NOT NULL, added INTEGER NOT NULL, added_by TEXT NOT NULL DEFAULT '', seen INTEGER NOT NULL DEFAULT 0
+	);
+	CREATE TABLE IF NOT EXISTS local_users (
+		uid TEXT PRIMARY KEY,          -- local:<username in lower case>
+		username TEXT NOT NULL, hash TEXT NOT NULL, created INTEGER NOT NULL, last_login INTEGER NOT NULL DEFAULT 0, disabled INTEGER NOT NULL DEFAULT 0
 	);
 	CREATE TABLE IF NOT EXISTS invites (
 		id TEXT PRIMARY KEY,           -- short public id

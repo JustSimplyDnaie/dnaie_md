@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// dnaie Notes client. No build step, no third-party code. Code by JustSimplyDnaie (https://dnaie.com).
+// dnaie_md client. No build step, no third-party code. Code by JustSimplyDnaie (https://dnaie.com).
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -244,14 +244,14 @@ function resultRow(e, extra = '') {
 }
 
 async function viewHome() {
-	document.title = me.siteName || 'dnaie Notes';
+	document.title = me.siteName || 'dnaie_md';
 	const [recent, src, readme] = await Promise.all([
 		api('/api/v1/recent?limit=12'),
 		me.editor ? api('/api/v1/sources').catch(() => ({ sources: [] })) : { sources: [] },
 		api('/api/v1/note?path=README.md').catch(() => null),
 	]);
 	const srcCards = src.sources.map((s) => `<a class="card" href="${folderUrl('Sources/' + s.id)}"><h3>${esc(s.id)}</h3><p>${s.ok === false ? `<span class="bad">Last sync failed</span> · last good ${fmtDate(Date.parse(s.lastOk)) || 'never'}` : `Synced ${fmtDate(Date.parse(s.scannedAt))}`}</p><p>${s.copied} docs · ${s.listed} listed · ${s.locked} locked</p></a>`).join('');
-	main.innerHTML = `<div class="home-hero"><h1>${esc(me.name ? 'Hello, ' + me.name.split(' ')[0] : 'dnaie Notes')}</h1><p>${esc(me.description || '')} Press <kbd>Ctrl</kbd> <kbd>K</kbd> to find anything.</p></div>
+	main.innerHTML = `<div class="home-hero"><h1>${esc(me.name ? 'Hello, ' + me.name.split(' ')[0] : 'dnaie_md')}</h1><p>${esc(me.description || '')} Press <kbd>Ctrl</kbd> <kbd>K</kbd> to find anything.</p></div>
 	<div class="row"><a class="btn primary" href="/new">${icon('plus')} New note</a> <a class="btn" href="/search">${icon('search')} Search</a> <a class="btn" href="/graph">${icon('graph')} Graph</a></div>
 	<h2 class="section-title">Recently changed</h2>
 	<ul class="results">${recent.items.map((e) => resultRow(e)).join('') || '<li class="empty">Nothing yet.</li>'}</ul>
@@ -262,7 +262,7 @@ async function viewHome() {
 async function viewFolder(dir) {
 	current.path = '';
 	const { items } = await api('/api/v1/tree?dir=' + encodeURIComponent(dir));
-	document.title = dir.split('/').pop() + ' · dnaie Notes';
+	document.title = dir.split('/').pop() + ' · dnaie_md';
 	const ro = (me.readOnlyFolders || []).some((f) => dir === f || dir.startsWith(f + '/'));
 	const canNew = me.editor && !ro;
 	main.innerHTML = `${crumbs(dir, true)}<div class="note-head"><h1>${esc(dir.split('/').pop())}</h1>${canNew ? `<div class="note-tools"><a class="btn small" href="/new?dir=${encodeURIComponent(dir)}">${icon('plus')} New note here</a></div>` : ''}</div>
@@ -284,7 +284,7 @@ function lockedCard(n) {
 async function viewNote(p) {
 	current.path = p;
 	const n = await api('/api/v1/note?path=' + encodeURIComponent(p));
-	document.title = n.title + ' · dnaie Notes';
+	document.title = n.title + ' · dnaie_md';
 	revealInTree(p);
 	if (n.kind === 'locked' || n.kind === 'file') { main.innerHTML = lockedCard(n); return; }
 	if (n.titleOnly) { main.innerHTML = `${crumbs(p)}<div class="lock-card">${icon('lock', 'big')}<h1>${esc(n.title)}</h1><p>The owner shares only the titles in this section, not the note itself.</p></div>`; return; }
@@ -323,7 +323,7 @@ async function viewNote(p) {
 
 async function viewSearch() {
 	const q = new URLSearchParams(location.search).get('q') || '';
-	document.title = (q ? q + ' · ' : '') + 'Search · dnaie Notes';
+	document.title = (q ? q + ' · ' : '') + 'Search · dnaie_md';
 	main.innerHTML = `<h1 class="page-title">Search</h1><form class="search-box" role="search"><input type="search" name="q" value="${esc(q)}" placeholder="Words, &quot;a phrase&quot;, file names…" aria-label="Search the vault" autocomplete="off" enterkeyhint="search"><button class="btn primary">Search</button></form><div id="sr"></div>`;
 	const form = $('form', main);
 	form.addEventListener('submit', (e) => { e.preventDefault(); navigate('/search?q=' + encodeURIComponent(form.q.value.trim()), { replace: true }); });
@@ -342,17 +342,17 @@ async function viewSearch() {
 }
 
 async function viewTags() {
-	document.title = 'Tags · dnaie Notes';
+	document.title = 'Tags · dnaie_md';
 	const { tags } = await api('/api/v1/tags');
 	main.innerHTML = `<h1 class="page-title">Tags</h1><div class="tag-cloud">${tags.map((t) => `<a class="chip" href="/tags/${enc(t.tag)}">#${esc(t.tag)} · ${t.count}</a>`).join('') || '<p class="muted">No tags yet. Add <code>#tag</code> in a note or <code>tags: [a, b]</code> in its front-matter.</p>'}</div>`;
 }
 async function viewTag(tag) {
-	document.title = '#' + tag + ' · dnaie Notes';
+	document.title = '#' + tag + ' · dnaie_md';
 	const { items } = await api('/api/v1/tag?name=' + encodeURIComponent(tag));
 	main.innerHTML = `<nav class="crumbs"><a href="/tags">Tags</a></nav><h1 class="page-title">#${esc(tag)}</h1><ul class="results">${items.map((e) => resultRow(e)).join('') || '<li class="empty">No notes with this tag.</li>'}</ul>`;
 }
 async function viewRecent() {
-	document.title = 'Recent · dnaie Notes';
+	document.title = 'Recent · dnaie_md';
 	const { items } = await api('/api/v1/recent?limit=100');
 	main.innerHTML = `<h1 class="page-title">Recently changed</h1><ul class="results">${items.map((e) => resultRow(e)).join('')}</ul>`;
 }
@@ -469,7 +469,7 @@ function forceGraph(canvas, data, { center = '', mini = false, onGroups } = {}) 
 	return g;
 }
 async function viewGraph() {
-	document.title = 'Graph · dnaie Notes';
+	document.title = 'Graph · dnaie_md';
 	main.innerHTML = '<h1 class="page-title">Link graph</h1><div class="graph-legend" id="legend"></div><div class="graph-page"><canvas id="bigGraph" aria-label="Graph of linked notes. Tap a dot to open the note."></canvas></div><p class="row"><button class="btn small" id="zin">Zoom in</button> <button class="btn small" id="zout">Zoom out</button> <span class="muted">Drag to move, scroll or use the buttons to zoom, tap a dot to open it.</span></p>';
 	const data = await api('/api/v1/graph');
 	const g = forceGraph($('#bigGraph'), data, { onGroups: (gs) => { $('#legend').innerHTML = gs.map(([n, col]) => `<span><i data-c="${esc(col)}"></i>${esc(n)}</span>`).join('') + `<span>${data.nodes.length} notes · ${data.links.length} links</span>`; $$('#legend i').forEach((i) => { i.style.background = i.dataset.c; }); } });
@@ -495,7 +495,7 @@ async function viewEdit(p) {
 	if (restore !== null) { content = restore; sessionStorage.removeItem('restore:' + p); }
 	const draftKey = 'draft:' + (p || 'new');
 	const draft = store.get(draftKey);
-	document.title = (p ? 'Edit ' + (n?.title || p) : 'New note') + ' · dnaie Notes';
+	document.title = (p ? 'Edit ' + (n?.title || p) : 'New note') + ' · dnaie_md';
 	main.innerHTML = `<div class="editor">
 		${p ? crumbs(p) : ''}
 		<div class="ed-path"><label for="edPath">${p ? 'File' : 'Save as (folder/name.md)'}</label><input id="edPath" value="${esc(path)}" ${p ? 'readonly' : ''} spellcheck="false" autocapitalize="off">${p ? '<button class="btn small" id="edMove">Move or rename</button>' : ''}</div>
@@ -507,6 +507,7 @@ async function viewEdit(p) {
 			<button class="fmt" data-f="t" title="Task" aria-label="Task">&#9744;</button>
 			<button class="fmt" data-f="c" title="Code" aria-label="Code">&lt;/&gt;</button>
 			<button class="fmt" data-f="q" title="Callout" aria-label="Callout">!</button>
+			<button class="fmt" data-f="img" title="Add an image (or paste / drop one)" aria-label="Add an image">${icon('image')}</button><input type="file" id="edFile" accept="image/png,image/jpeg,image/gif,image/webp,image/avif" hidden>
 			<span class="sp"></span>
 			<button class="btn small only-narrow" id="edPrev" aria-pressed="false">Preview</button>
 			${p ? '<button class="btn small danger" id="edDel">Delete</button>' : ''}
@@ -549,8 +550,26 @@ async function viewEdit(p) {
 	const linePrefix = (pre) => { const s = ta.selectionStart; const ls = ta.value.lastIndexOf('\n', s - 1) + 1; ta.setRangeText(pre, ls, ls, 'end'); ta.focus(); ta.dispatchEvent(new Event('input')); };
 	$$('.fmt').forEach((b) => b.addEventListener('click', () => ({
 		b: () => wrap('**', '**', 'bold'), i: () => wrap('*', '*', 'italic'), h: () => linePrefix('## '), w: () => wrap('[[', ']]', 'Note name'),
-		t: () => linePrefix('- [ ] '), c: () => wrap('`', '`', 'code'), q: () => linePrefix('> [!note] '),
+		t: () => linePrefix('- [ ] '), c: () => wrap('`', '`', 'code'), q: () => linePrefix('> [!note] '), img: () => $('#edFile').click(),
 	})[b.dataset.f]()));
+	// Images: upload (button, paste or drop) and insert an embed where the cursor is.
+	const upload = async (file) => {
+		if (!file || !/^image\/(png|jpeg|gif|webp|avif)$/.test(file.type)) { toast('Only png, jpg, gif, webp or avif images'); return; }
+		const ext = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp', 'image/avif': 'avif' }[file.type];
+		const name = (file.name && /\.[a-z0-9]+$/i.test(file.name) ? file.name.replace(/\.[a-z0-9]+$/i, '') : 'image-' + new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')) + '.' + ext;
+		status.textContent = 'Uploading ' + name + '…';
+		try {
+			const r = await fetch('/api/v1/upload?name=' + encodeURIComponent(name), { method: 'POST', headers: { 'Content-Type': file.type, 'X-CSRF-Token': me.csrf || '' }, body: file, credentials: 'same-origin' });
+			const j = await r.json().catch(() => ({}));
+			if (!r.ok) throw new Error(j.error || 'Upload failed (' + r.status + ')');
+			const s = ta.selectionStart; ta.setRangeText(j.embed + '\n', s, ta.selectionEnd, 'end'); ta.focus(); ta.dispatchEvent(new Event('input'));
+			status.textContent = 'Added ' + j.path + ' (saved with the note when you save)';
+		} catch (e) { status.textContent = ''; toast(e.message); }
+	};
+	$('#edFile').addEventListener('change', (e) => { for (const f of e.target.files) upload(f); e.target.value = ''; });
+	ta.addEventListener('paste', (e) => { const f = [...(e.clipboardData?.files || [])].find((x) => x.type.startsWith('image/')); if (f) { e.preventDefault(); upload(f); } });
+	ta.addEventListener('dragover', (e) => { if ([...(e.dataTransfer?.items || [])].some((i) => i.kind === 'file')) e.preventDefault(); });
+	ta.addEventListener('drop', (e) => { const fs = [...(e.dataTransfer?.files || [])].filter((x) => x.type.startsWith('image/')); if (fs.length) { e.preventDefault(); fs.forEach(upload); } });
 	ta.addEventListener('keydown', (e) => {
 		if (ac.el && !ac.el.hidden) {
 			if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); ac.sel = (ac.sel + (e.key === 'ArrowDown' ? 1 : -1) + ac.items.length) % ac.items.length; acDraw(); return; }
@@ -639,7 +658,7 @@ async function viewHistory(p) {
 	current.path = p;
 	const n = await api('/api/v1/note?render=0&path=' + encodeURIComponent(p));
 	const { items } = await api('/api/v1/history?path=' + encodeURIComponent(p));
-	document.title = 'History of ' + n.title + ' · dnaie Notes';
+	document.title = 'History of ' + n.title + ' · dnaie_md';
 	main.innerHTML = `${crumbs(p)}<div class="note-head"><h1>History: ${esc(n.title)}</h1><div class="note-tools"><a class="btn small" href="${noteUrl(p)}">Back to the note</a></div></div>
 	<div class="hist"><ul class="hist-list" aria-label="Saved versions">${items.map((c, i) => `<li><button data-rev="${esc(c.rev)}" ${i === 0 ? 'aria-current="true"' : ''}>${esc(c.subject)}<small>${esc(c.author)} · ${new Date(c.at).toLocaleString('en-GB')}</small></button></li>`).join('') || '<li class="empty">No saved versions yet.</li>'}</ul>
 	<div><div class="row" id="hTools"></div><pre class="diff" id="hDiff" aria-label="Changes in this version"></pre></div></div>`;
@@ -658,18 +677,40 @@ async function viewHistory(p) {
 
 // ---- Settings ----
 async function viewSettings() {
-	document.title = 'Settings · dnaie Notes';
-	const [prefs, tokens, src, people, inst] = await Promise.all([
+	document.title = 'Settings · dnaie_md';
+	const [prefs, tokens, src, people, inst, host, usage] = await Promise.all([
 		api('/api/v1/prefs'), me.editor ? api('/api/v1/tokens') : { tokens: [] }, me.editor ? api('/api/v1/sources') : { sources: [] },
-		me.owner ? api('/api/v1/people').catch(() => null) : null, me.owner ? api('/api/v1/install').catch(() => null) : null,
+		me.people ? api('/api/v1/people').catch(() => null) : null, me.owner && !me.hosted ? api('/api/v1/install').catch(() => null) : null,
+		me.hosted ? api('/api/hosted/me').catch(() => null) : null, me.editor ? api('/api/v1/usage').catch(() => null) : null,
 	]);
 	const hub = (me.issuer || '').replace(/^https:\/\//, '');
+	const quota = host?.quota || usage?.quota || 0, used = usage?.used ?? host?.used ?? 0;
+	const pct = quota ? Math.min(100, Math.round((used / quota) * 100)) : 0;
+	const account = me.hosted
+		? `<p class="help">Signed in with your ${esc(host?.providerName || 'dnaie.com')} account as <strong>${esc(me.name || host?.name || '')}</strong>. This workspace is yours alone.</p><div class="row"><button class="btn" id="signOut">Sign out</button></div>`
+		: me.mode === 'local'
+			? `<p class="help">Signed in as <strong>${esc(me.name || me.uid)}</strong>${me.owner ? ', the owner of this install' : ''}.</p><div class="row"><button class="btn" id="signOut">Sign out</button></div>
+				<h3 class="sub-h">Change password</h3><div class="row"><input type="password" id="pwCur" placeholder="Current password" autocomplete="current-password" aria-label="Current password"><input type="password" id="pwNew" placeholder="New password (10+ characters)" autocomplete="new-password" aria-label="New password"><button class="btn" id="pwSave">Change</button></div>`
+			: me.mode === 'none'
+				? `<p class="help">No sign-in: this install trusts everyone who can open it. ${me.exposed ? '<strong class="err">It was opened from another computer, so anyone on that network can read and change your notes.</strong> ' : ''}To open it to other people, switch to accounts with passwords (<code>"auth": { "mode": "local" }</code> in the settings file).</p>`
+				: `<p class="help">Signed in with your account at ${esc(hub)} as <strong>${esc(me.name || me.uid)}</strong>${me.owner ? ', the owner of this install' : ''}. ${me.hubLogout ? 'Signing out here signs you out of that account everywhere.' : 'Signing out here signs you out of this install only.'}</p>
+					<div class="row"><button class="btn" id="signOut">Sign out</button>${me.appsUrl ? ` <a class="btn" href="${esc(me.appsUrl)}" rel="noopener">Apps you allowed</a>` : ''}</div>`;
+	const storage = me.editor ? `<section><h2>${me.hosted ? 'Your workspace' : 'Your notes'}</h2>
+		${quota ? `<div class="meter" role="meter" aria-valuemin="0" aria-valuemax="${quota}" aria-valuenow="${used}" aria-label="Storage used"><i data-pct="${pct}"></i></div><p class="help">${fmtSize(used)} of ${fmtSize(quota)} used (notes, images and their history).${pct >= 90 ? ' <strong>Nearly full:</strong> delete notes or images, or clear the history, to make room.' : ''}</p>` : ''}
+		${host?.paused ? '<p class="err">Changes are paused for a while: the server is low on storage. Your notes are safe and readable.</p>' : ''}
+		${me.editor ? '<details class="imgs" id="imgList"><summary>Images</summary><p class="muted">Loading…</p></details>' : ''}
+		<div class="row"><a class="btn" href="/api/v1/export" download>${icon('download')} Download everything (zip)</a>${me.history && me.owner ? ' <button class="btn" id="histClear">Clear history</button>' : ''}${me.hosted && host && !host.pinned ? ' <button class="btn danger" id="wsDelete">Delete workspace</button>' : ''}</div>
+		<p class="help">The zip holds your notes and images as plain files${me.hosted ? ', ready for any markdown app or a self-hosted dnaie_md' : ''}.${me.history && me.owner ? ' Clearing the history keeps every note as it is now and forgets older versions, which frees their space.' : ''}${me.hosted ? ` <a href="${esc(host?.terms || '/terms')}">Terms</a>${host?.privacy ? ` · <a href="${esc(host.privacy)}">Privacy</a>` : ''}.` : ''}</p></section>` : '';
+	const agents = me.hosted && host ? `<section><h2>Connect an AI agent</h2><p class="help">Claude Code (or any app that speaks MCP over HTTP) connects with one line; your browser opens, you sign in and choose what it may do.</p>
+		<div class="secret-box" id="mcpCmd">claude mcp add --transport http dnaie-notes ${esc(host.mcpUrl)}</div><div class="row"><button class="btn small" id="mcpCopy">${icon('copy')} Copy</button></div>
+		<h3 class="sub-h">Connected apps</h3>
+		${host.apps.length ? `<div class="table-wrap"><table><thead><tr><th>App</th><th>May</th><th>Last used</th><th></th></tr></thead><tbody>${host.apps.map((a) => `<tr><td>${esc(a.name)}<br><small class="muted">returns to ${esc(a.returnsTo || 'an app')} · allowed ${fmtDate(a.created)}</small></td><td>${a.scope.write ? 'Read and write' : 'Read only'}${a.scope.personal ? ' + Personal' : ''}</td><td>${a.lastUsed ? fmtDate(a.lastUsed) : 'Not yet'}</td><td><button class="btn small danger" data-unapp="${esc(a.id)}">Remove</button></td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">None yet.</p>'}</section>` : '';
 	const MODE_LABEL = { hidden: 'Hidden entirely', name: 'Section name only', titles: 'File titles only', team: 'Readable by the team', public: 'Public (when public pages are on)' };
 	const theme = document.documentElement.dataset.theme || '';
 	main.innerHTML = `<div class="settings"><h1 class="page-title">Settings</h1>
-	<section><h2>Account</h2><p class="help">Signed in with your Retesseo account (${esc(hub)}) as <strong>${esc(me.name || me.uid)}</strong>${me.owner ? ', the owner of this install' : ''}. ${me.hubLogout ? 'Signing out here signs you out of your Retesseo account everywhere.' : 'Signing out here signs you out of this install only.'}</p>
-		<div class="row"><button class="btn" id="signOut">Sign out</button>${me.appsUrl ? ` <a class="btn" href="${esc(me.appsUrl)}" rel="noopener">Apps you allowed (Retesseo)</a>` : ''}</div></section>
-	${people ? `<section><h2>People</h2><p class="help">Who else can sign in here with their Retesseo account. Editors can read and edit everything except other people's Personal folders; readers see notes marked <code>team</code> or <code>public</code>.</p>
+	<section><h2>Account</h2>${account}</section>
+	${storage}${agents}
+	${people ? `<section><h2>People</h2><p class="help">Who else can sign in here${me.mode === 'local' ? ' (with a user name and password they choose from your invite link)' : ''}. Editors can read and edit everything except other people's Personal folders; readers see notes marked <code>team</code> or <code>public</code>.</p>
 		<div class="table-wrap"><table><thead><tr><th>Person</th><th>Access</th><th>Last signed in</th><th></th></tr></thead><tbody>
 		<tr><td>${esc(me.name || 'You')}</td><td>Owner</td><td>Now</td><td></td></tr>
 		${people.members.filter((m) => m.uid !== me.uid).map((m) => `<tr><td>${esc(m.name || 'Someone')}<br><small class="muted">added ${fmtDate(m.added)}</small></td><td><select data-role="${esc(m.uid)}" aria-label="Access for ${esc(m.name || 'this person')}"><option value="editor" ${m.role === 'editor' ? 'selected' : ''}>Editor</option><option value="team" ${m.role === 'team' ? 'selected' : ''}>Reader</option></select></td><td>${m.seen ? fmtDate(m.seen) : 'Not yet'}</td><td><button class="btn small danger" data-remove="${esc(m.uid)}">Remove</button></td></tr>`).join('')}
@@ -677,8 +718,8 @@ async function viewSettings() {
 		${people.invites.length ? `<h3 class="sub-h">Open invites</h3><ul class="plain-list">${people.invites.map((i) => `<li>${i.role === 'editor' ? 'Editor' : 'Reader'}${i.note ? ' · ' + esc(i.note) : ''} · ends ${new Date(i.expires).toLocaleDateString('en-GB')} <button class="btn small" data-uninvite="${esc(i.id)}">Cancel</button></li>`).join('')}</ul>` : ''}
 		<h3 class="sub-h">Invite someone</h3>
 		<div class="row"><select id="invRole" aria-label="Access"><option value="team">Reader</option><option value="editor">Editor</option></select><input type="text" id="invNote" placeholder="Note to self, e.g. their name" aria-label="Note"><button class="btn primary" id="invMake">Make invite link</button></div>
-		<p class="help">The link works once, for 7 days. They sign in with (or create) a Retesseo account and approve this install.</p><div id="invOut"></div></section>` : ''}
-	<section><h2>Appearance</h2><p class="help">${me.hubSync ? 'Follows your Retesseo account on every site.' : 'Saved in this browser.'}</p><div class="row" role="radiogroup" aria-label="Colour scheme">${[['', 'Follow this device'], ['light', 'Light'], ['dark', 'Dark']].map(([v, l]) => `<label class="radio"><input type="radio" name="theme" value="${v}" ${theme === v ? 'checked' : ''}> ${l}</label>`).join('')}</div></section>
+		<p class="help">The link works once, for 7 days. ${me.mode === 'local' ? 'They pick a user name and password on it.' : 'They sign in with their account and approve this install.'}</p><div id="invOut"></div></section>` : ''}
+	<section><h2>Appearance</h2><p class="help">${me.hubSync ? 'Follows your account on every site.' : 'Saved in this browser.'}</p><div class="row" role="radiogroup" aria-label="Colour scheme">${[['', 'Follow this device'], ['light', 'Light'], ['dark', 'Dark']].map(([v, l]) => `<label class="radio"><input type="radio" name="theme" value="${v}" ${theme === v ? 'checked' : ''}> ${l}</label>`).join('')}</div></section>
 	${me.personalRoots.length ? `<section><h2>Personal area</h2><p class="help">What other people (the team, once it has access) can see of your Personal area. You always see everything; agent tokens see nothing here unless a token is made for it. Most private choice first.</p>
 		<div class="table-wrap"><table><thead><tr><th>Section</th><th>Others see</th></tr></thead><tbody>${prefs.sections.map((s) => `<tr><td>${esc(s.root)}${s.section ? ' / ' + esc(s.section) : ' (files at the top)'}</td><td><select data-sec="${esc(s.section)}" aria-label="What others see of ${esc(s.section || 'the top level')}">${prefs.modes.map((m) => `<option value="${m}" ${s.mode === m ? 'selected' : ''}>${MODE_LABEL[m]}</option>`).join('')}</select></td></tr>`).join('')}</tbody></table></div>
 		<div class="row"><label for="secDefault">New sections start as</label><select id="secDefault">${prefs.modes.map((m) => `<option value="${m}" ${prefs.prefs.sectionDefault === m ? 'selected' : ''}>${MODE_LABEL[m]}</option>`).join('')}</select></div>
@@ -686,23 +727,24 @@ async function viewSettings() {
 		<div class="row" role="radiogroup" aria-label="Links into Personal"><label class="radio"><input type="radio" name="plinks" value="stub" ${prefs.prefs.personalLinks === 'stub' ? 'checked' : ''}> A "private note" stub (no title)</label><label class="radio"><input type="radio" name="plinks" value="hidden" ${prefs.prefs.personalLinks === 'hidden' ? 'checked' : ''}> Nothing (the link is hidden)</label></div>
 		${!prefs.publicEnabled ? '<p class="help">Public pages are switched off for the whole vault, so "Public" acts like "Readable by the team" for now.</p>' : ''}
 		<button class="btn primary" id="savePrefs">Save personal settings</button></section>` : ''}
-	${me.editor ? `<section><h2>Agent tokens</h2><p class="help">Read-only keys for Claude, dnAI-e and other tools to read the vault through the API or <a href="/llms.txt">llms.txt</a>. Only a hash is stored; the key is shown once.</p>
-		<div class="table-wrap"><table><thead><tr><th>Name</th><th>Can read</th><th>Last used</th><th></th></tr></thead><tbody>${tokens.tokens.map((t) => `<tr><td>${esc(t.name)}<br><small class="muted">${esc(t.id)}${t.expires ? ' · expires ' + new Date(t.expires).toLocaleDateString('en-GB') : ''}</small></td><td>${t.scopes.read?.length ? t.scopes.read.map((x) => esc(x || 'Everything (not Personal)')).join(', ') : 'Nothing'}${t.scopes.personal?.length ? ' + ' + t.scopes.personal.map(esc).join(', ') : ''}${t.scopes.write?.length ? '<br>writes: ' + t.scopes.write.map(esc).join(', ') : ''}${t.scopes.import?.length ? '<br>imports: ' + t.scopes.import.map(esc).join(', ') : ''}</td><td>${t.last_used ? fmtDate(t.last_used) : 'Never'}</td><td>${t.revoked ? '<span class="muted">Revoked</span>' : `<button class="btn small danger" data-revoke="${esc(t.id)}">Revoke</button>`}</td></tr>`).join('') || '<tr><td colspan="4" class="muted">No tokens yet.</td></tr>'}</tbody></table></div>
+	${me.editor ? `<section><h2>Agent tokens</h2><p class="help">Keys for scripts and agents to read (and, if you allow it, write) notes through the API, the MCP server or <a href="/llms.txt">llms.txt</a>.${me.hosted ? ' Connected apps (above) appear here too.' : ''} Only a hash is stored; the key is shown once.</p>
+		<div class="table-wrap"><table><thead><tr><th>Name</th><th>Can read</th><th>Last used</th><th></th></tr></thead><tbody>${tokens.tokens.map((t) => `<tr><td>${esc(t.name)}<br><small class="muted">${esc(t.id)}${t.expires ? ' · expires ' + new Date(t.expires).toLocaleDateString('en-GB') : ''}</small></td><td>${t.scopes.read?.length ? t.scopes.read.map((x) => esc(x || (me.personalRoots.length ? 'Everything (not Personal)' : 'Everything'))).join(', ') : 'Nothing'}${t.scopes.personal?.length ? ' + ' + t.scopes.personal.map(esc).join(', ') : ''}${t.scopes.write?.length ? '<br>writes: ' + t.scopes.write.map((x) => esc(x || 'everywhere it can read')).join(', ') : ''}${t.scopes.import?.length ? '<br>imports: ' + t.scopes.import.map(esc).join(', ') : ''}</td><td>${t.last_used ? fmtDate(t.last_used) : 'Never'}</td><td>${t.revoked ? '<span class="muted">Revoked</span>' : `<button class="btn small danger" data-revoke="${esc(t.id)}">Revoke</button>`}</td></tr>`).join('') || '<tr><td colspan="4" class="muted">No tokens yet.</td></tr>'}</tbody></table></div>
 		<h3 class="sub-h">New token</h3>
 		<div class="row"><input type="text" id="tkName" placeholder="Name, e.g. My AI assistant" aria-label="Token name"></div>
 		<div class="row"><input type="text" id="tkRead" placeholder="Folders, comma-separated (empty = everything except Personal)" aria-label="Folders it can read" class="grow"></div>
 		${me.personalRoots.length ? `<div class="row"><label class="radio"><input type="checkbox" id="tkPersonal"> Also read my Personal area</label></div>` : ''}
+		<div class="row"><label class="radio"><input type="checkbox" id="tkWrite"> Can also create and edit notes in those folders</label></div>
 		<div class="row"><label for="tkDays">Expires after</label><select id="tkDays"><option value="0">Never</option><option value="7">7 days</option><option value="30">30 days</option><option value="90" selected>90 days</option><option value="365">1 year</option></select><button class="btn primary" id="tkMake">Make token</button></div>
 		<div id="tkOut"></div></section>` : ''}
 	${src.sources.length ? `<section><h2>Sources</h2><p class="help">Collected by a sync job, read-only here. Copies are text docs only, with key-shaped strings redacted; secrets and backups are listed as locked.</p><div class="table-wrap"><table><thead><tr><th>Source</th><th>Last sync</th><th>Docs / listed / locked</th></tr></thead><tbody>${src.sources.map((s) => `<tr><td>${esc(s.id)}<br><small class="muted">${esc(s.host || '')}</small></td><td>${s.ok === false ? `<span class="err">Failed: ${esc(s.error)}</span>` : fmtDate(Date.parse(s.scannedAt))}</td><td>${s.copied} / ${s.listed} / ${s.locked}${s.redactions ? `<br><small class="muted">${s.redactions} redaction(s)</small>` : ''}</td></tr>`).join('')}</tbody></table></div></section>` : ''}
 	${inst ? `<section><h2>This install</h2><dl class="facts"><dt>Version</dt><dd>${esc(inst.version)}${inst.update.available ? ` · <strong>${esc(inst.update.latest)} is available</strong>` : inst.update.checkedAt ? ' · up to date' : ''}</dd>
 		<dt>Notes folder</dt><dd><code>${esc(inst.vault)}</code></dd><dt>Address</dt><dd><code>${esc(inst.address)}</code></dd><dt>History</dt><dd>${inst.history ? 'Every save is a git commit' : inst.historySetting === 'git' ? 'Off (git is not installed)' : 'Off'}</dd>
-		<dt>Sign-in</dt><dd>${esc(inst.hub.replace(/^https:\/\//, ''))}${inst.registered ? ' (registered by this install)' : ''}</dd><dt>Settings file</dt><dd><code>${esc(inst.configFile)}</code></dd></dl>
+		<dt>Sign-in</dt><dd>${inst.mode === 'oidc' ? esc(inst.hub.replace(/^https:\/\//, '')) + (inst.registered ? ' (registered by this install)' : '') : inst.mode === 'local' ? 'Accounts with passwords' : 'None (one local user)'}</dd><dt>Settings file</dt><dd><code>${esc(inst.configFile)}</code></dd></dl>
 		${inst.update.available && inst.update.notes ? `<p class="help">${esc(inst.update.notes)}</p>` : ''}
 		<div class="row"><button class="btn" id="updCheck">Check for updates</button>${inst.update.canApply ? ' <button class="btn primary" id="updApply">Update now</button>' : ''}</div>
 		${inst.update.available && !inst.update.canApply ? `<p class="help">${esc(inst.update.howTo)}</p>` : ''}
-		<p class="help">To change the folder or address later, edit the settings file and restart dnaie Notes.</p></section>` : ''}
-	<section><h2>About</h2><p class="help">dnaie Notes ${esc(VERSION.split('+')[0])}. Markdown files in a folder${me.history ? ' with git history; every save is kept' : ''}. API: <code>/api/v1/notes</code>, <code>/api/v1/search?q=</code>, <code>/api/v1/raw?path=</code>, and <a href="/llms.txt">llms.txt</a>. Code by <a href="https://dnaie.com" rel="noopener">JustSimplyDnaie</a>.</p></section>
+		<p class="help">To change the folder or address later, edit the settings file and restart dnaie_md.</p></section>` : ''}
+	<section><h2>About</h2><p class="help">dnaie_md ${esc(VERSION.split('+')[0])}. Markdown files in a folder${me.history ? ' with git history; every save is kept' : ''}. API: <code>/api/v1/notes</code>, <code>/api/v1/search?q=</code>, <code>/api/v1/raw?path=</code>, and <a href="/llms.txt">llms.txt</a>. Code by <a href="https://dnaie.com" rel="noopener">JustSimplyDnaie</a>.</p></section>
 	</div>`;
 	$$('[data-role]').forEach((s) => s.addEventListener('change', async () => { try { await api('/api/v1/people/role', { method: 'POST', body: { uid: s.dataset.role, role: s.value } }); toast('Saved'); } catch (e) { toast(e.message); } }));
 	$$('[data-remove]').forEach((b) => b.addEventListener('click', async () => {
@@ -719,10 +761,45 @@ async function viewSettings() {
 	});
 	$('#updCheck')?.addEventListener('click', async () => { try { const r = await api('/api/v1/install/check', { method: 'POST', body: {} }); toast(r.available ? r.latest + ' is available' : 'Up to date'); viewSettings(); } catch (e) { toast(e.message); } });
 	$('#updApply')?.addEventListener('click', async () => {
-		if (!(await confirmDialog('Update now?', 'dnaie Notes downloads the new version, checks its signature and restarts. It takes a few seconds.', [{ label: 'Cancel', value: false }, { label: 'Update', value: true, primary: true }]))) return;
+		if (!(await confirmDialog('Update now?', 'dnaie_md downloads the new version, checks its signature and restarts. It takes a few seconds.', [{ label: 'Cancel', value: false }, { label: 'Update', value: true, primary: true }]))) return;
 		try { const r = await api('/api/v1/install/update', { method: 'POST', body: {} }); toast(r.updated ? 'Updated to ' + r.version + '; restarting…' : 'Already up to date'); if (r.updated) setTimeout(() => location.reload(), 6000); } catch (e) { toast(e.message); }
 	});
-	$('#signOut').addEventListener('click', async () => { try { const r = await api('/auth/logout', { method: 'POST', body: {} }); location.href = r.to; } catch (e) { toast(e.message); } });
+	$$('.meter i[data-pct]').forEach((i) => { i.style.width = i.dataset.pct + '%'; if (Number(i.dataset.pct) >= 90) i.classList.add('full'); });
+	$('#imgList')?.addEventListener('toggle', async (ev) => {
+		const box = ev.currentTarget; if (!box.open || box.dataset.loaded) return; box.dataset.loaded = '1';
+		const draw = async () => {
+			const { items } = await api('/api/v1/attachments');
+			box.innerHTML = `<summary>Images (${items.length})</summary>` + (items.length ? `<ul class="plain-list">${items.map((i) => `<li><a href="/file/${enc(i.path)}" target="_blank" rel="noopener">${esc(i.path)}</a> <small class="muted">${fmtSize(i.size)}</small>${i.readOnly ? '' : ` <button class="btn small danger" data-delimg="${esc(i.path)}">Delete</button>`}</li>`).join('')}</ul>` : '<p class="muted">No images yet.</p>');
+			box.open = true;
+			$$('[data-delimg]', box).forEach((b) => b.addEventListener('click', async () => {
+				if (!(await confirmDialog('Delete this image?', b.dataset.delimg + ' is removed; notes that show it get a placeholder.', [{ label: 'Cancel', value: false }, { label: 'Delete', value: true, primary: true }]))) return;
+				try { await api('/api/v1/note/delete', { method: 'POST', body: { path: b.dataset.delimg } }); toast('Deleted'); draw(); } catch (e) { toast(e.message); }
+			}));
+		};
+		try { await draw(); } catch (e) { box.innerHTML = `<summary>Images</summary><p class="err">${esc(e.message)}</p>`; }
+	});
+	$('#mcpCopy')?.addEventListener('click', async () => { try { await navigator.clipboard.writeText($('#mcpCmd').textContent); toast('Copied'); } catch { toast('Select the text and copy it'); } });
+	$$('[data-unapp]').forEach((b) => b.addEventListener('click', async () => {
+		if (!(await confirmDialog('Remove this app?', 'It loses access to your notes straight away. Connecting it again asks you once more.', [{ label: 'Cancel', value: false }, { label: 'Remove', value: true, primary: true }]))) return;
+		try { await api('/api/hosted/apps/revoke', { method: 'POST', body: { id: b.dataset.unapp } }); toast('Removed'); viewSettings(); } catch (e) { toast(e.message); }
+	}));
+	$('#histClear')?.addEventListener('click', async () => {
+		if (!(await confirmDialog('Clear the history?', 'Every note stays as it is now, but older versions are forgotten and cannot be restored. This frees the space they use.', [{ label: 'Cancel', value: false }, { label: 'Clear history', value: true, primary: true }]))) return;
+		try { const r = await api('/api/v1/history/clear', { method: 'POST', body: {} }); toast('History cleared; ' + fmtSize(r.used) + ' used now'); viewSettings(); } catch (e) { toast(e.message); }
+	});
+	$('#wsDelete')?.addEventListener('click', () => {
+		const m = openModal(`<h2>Delete your workspace?</h2><p>This deletes all your notes, images, history, agent tokens and connected apps from the server, straight away. It cannot be undone (backup copies expire within 12 months). Download a zip first if you want to keep anything.</p>
+			<label for="delConfirm">Type <strong>delete my notes</strong> to confirm</label><input id="delConfirm" class="mv-input" autocomplete="off" spellcheck="false">
+			<div class="row end"><button class="btn" data-x>Cancel</button><button class="btn danger" id="delGo">Delete everything</button></div>`, { label: 'Delete workspace', role: 'alertdialog' });
+		$('[data-x]', m.box).addEventListener('click', () => m.close());
+		$('#delGo', m.box).addEventListener('click', async () => {
+			try { const r = await api('/api/hosted/delete', { method: 'POST', body: { confirm: $('#delConfirm', m.box).value } }); location.href = r.to; } catch (e) { toast(e.message); }
+		});
+	});
+	$('#pwSave')?.addEventListener('click', async () => {
+		try { await api('/api/v1/account/password', { method: 'POST', body: { current: $('#pwCur').value, next: $('#pwNew').value } }); toast('Password changed; other devices are signed out'); viewSettings(); } catch (e) { toast(e.message); }
+	});
+	$('#signOut')?.addEventListener('click', async () => { try { const r = await api('/auth/logout', { method: 'POST', body: {} }); location.href = r.to; } catch (e) { toast(e.message); } });
 	$$('input[name=theme]').forEach((r) => r.addEventListener('change', () => { setTheme(r.value); toast('Saved'); }));
 	$('#savePrefs')?.addEventListener('click', async () => {
 		const sections = {}; $$('select[data-sec]').forEach((s) => { sections[s.dataset.sec] = s.value; });
@@ -735,7 +812,7 @@ async function viewSettings() {
 	$('#tkMake')?.addEventListener('click', async () => {
 		const read = $('#tkRead').value.split(',').map((x) => x.trim()).filter(Boolean);
 		try {
-			const t = await api('/api/v1/tokens', { method: 'POST', body: { name: $('#tkName').value.trim() || 'agent', read: read.length ? read : [''], personal: $('#tkPersonal')?.checked ? me.personalRoots : [], days: Number($('#tkDays').value) } });
+			const t = await api('/api/v1/tokens', { method: 'POST', body: { name: $('#tkName').value.trim() || 'agent', read: read.length ? read : [''], personal: $('#tkPersonal')?.checked ? me.personalRoots : [], write: $('#tkWrite')?.checked ? (read.length ? read : ['']) : [], days: Number($('#tkDays').value) } });
 			$('#tkOut').innerHTML = `<p class="help">Copy this now; it is not shown again.</p><div class="secret-box" id="tkSecret">${esc(t.token)}</div><div class="row"><button class="btn small" id="tkCopy">${icon('copy')} Copy</button></div>`;
 			$('#tkCopy').addEventListener('click', async () => { try { await navigator.clipboard.writeText(t.token); toast('Copied'); } catch { toast('Select the text and copy it'); } });
 		} catch (e) { toast(e.message); }
@@ -793,8 +870,8 @@ async function checkVersion() {
 }
 function showUpdate() {
 	upd.open = true;
-	const m = openModal(`<h2 id="updT">dnaie Notes has been updated</h2><p>Refresh to get the latest version. Anything you've typed is kept.</p><div class="actions"><button class="btn" id="updLater">Later</button><button class="btn primary" id="updNow">Refresh now</button></div>`,
-		{ cls: 'dialog', label: 'dnaie Notes has been updated', role: 'alertdialog', onClose: (why) => { upd.open = false; if (why !== 'refresh') upd.snoozeUntil = Date.now() + 10 * 60000; } });
+	const m = openModal(`<h2 id="updT">dnaie_md has been updated</h2><p>Refresh to get the latest version. Anything you've typed is kept.</p><div class="actions"><button class="btn" id="updLater">Later</button><button class="btn primary" id="updNow">Refresh now</button></div>`,
+		{ cls: 'dialog', label: 'dnaie_md has been updated', role: 'alertdialog', onClose: (why) => { upd.open = false; if (why !== 'refresh') upd.snoozeUntil = Date.now() + 10 * 60000; } });
 	$('#updLater', m.box).addEventListener('click', () => m.close('later'));
 	$('#updNow', m.box).addEventListener('click', () => {
 		const ta = $('#edText');
@@ -811,6 +888,11 @@ window.addEventListener('focus', checkVersion);
 (async function start() {
 	try { me = await api('/api/v1/me'); } catch (e) { if (e.message !== 'Signed out') main.innerHTML = `<p class="err">${esc(e.message)}</p>`; return; }
 	if (!me.editor) $('#newBtn')?.remove();
+	if (me.exposed) {
+		const b = document.createElement('div'); b.className = 'warn-banner'; b.setAttribute('role', 'alert');
+		b.innerHTML = '<strong>No sign-in, and this page was opened from another computer.</strong> Anyone who can reach this address can read and change your notes. Keep it to this computer, or switch to accounts with passwords (Settings).';
+		document.body.prepend(b);
+	}
 	renderSide();
 	render();
 	if (new URLSearchParams(location.search).get('welcome')) { history.replaceState(null, '', location.pathname); toast('All set. This install is yours.'); }
