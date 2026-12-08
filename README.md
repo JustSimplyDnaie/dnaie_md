@@ -64,3 +64,7 @@ Settings live in `data/config.json`; every option and its default is in `src/lib
 ## Licence
 
 Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+## No warranty
+
+This software is provided "as is", with **absolutely no warranty** of any kind, express or implied, including any warranty of merchantability or fitness for a particular purpose. You use it entirely at your own risk. The authors and copyright holders are not liable for any claim, damages, data loss or other liability arising from it or its use. See [LICENSE](LICENSE) for the full terms.
