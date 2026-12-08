@@ -28,6 +28,8 @@ export function setPrefs(uid, p) {
 		personalLinks: p.personalLinks === 'hidden' ? 'hidden' : 'stub',
 		sections: {},
 		theme: ['', 'light', 'dark'].includes(p.theme) ? p.theme : undefined,
+		lineBreaks: ['strict', 'soft'].includes(p.lineBreaks) ? p.lineBreaks : undefined,
+		newNoteTemplate: typeof p.newNoteTemplate === 'string' && p.newNoteTemplate.length <= 200 && !p.newNoteTemplate.split('/').some((x) => x === '..' || x.startsWith('.')) ? p.newNoteTemplate : undefined,
 	};
 	for (const [k, v] of Object.entries(p.sections || {})) {
 		if (typeof k === 'string' && k.length <= 120 && SECTION_MODES.includes(v)) clean.sections[k] = v;

@@ -70,3 +70,12 @@ the extra names in `"allowedHosts"`.
 
 Uninstall: `systemctl --user disable --now dnaie-notes` (Linux) or
 `launchctl bootout gui/$(id -u)/com.dnaie.notes` (macOS), and delete `~/.dnaie-notes`. Your notes folder is left alone.
+
+## Security headers
+
+Every page is sent with a strict Content-Security-Policy: `default-src 'none'; script-src 'self'; style-src 'self';
+img-src 'self' data:; media-src 'self'; font-src 'self'; connect-src 'self'; manifest-src 'self'; form-action 'self';
+frame-ancestors 'none'; base-uri 'none'`. Notes never run scripts or carry inline styles: raw HTML in a note is shown
+as text, and maths is rendered on the server to MathML with no style attributes. `media-src 'self'` (added in
+2026.12.10) lets audio and video attachments play (`![[clip.m4a]]`); PDFs open as their own page, so there is no
+`frame-src`. Attachments are served only to people who may read the folder they are in.

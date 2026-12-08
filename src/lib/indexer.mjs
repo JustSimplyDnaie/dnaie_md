@@ -6,7 +6,7 @@ import path from 'node:path';
 import { VAULT, config } from './config.mjs';
 import { open, tx } from './db.mjs';
 import { sha256 } from './util.mjs';
-import { splitFrontMatter, fmTags, inlineTags, wikiTargets, mdLinkTargets, firstHeading } from './markdown.mjs';
+import { splitFrontMatter, fmTags, inlineTags, wikiTargets, mdLinkTargets, firstHeading, fmLinkTargets, fmAliases, stripComments } from './markdown.mjs';
 import { isMarkdown, isTextDoc, MAX_TEXT } from './rules.mjs';
 
 // In-memory copy of the entries table: path -> entry (fm/tags/meta parsed).
@@ -14,6 +14,8 @@ const entries = new Map();
 // Images in the vault (for ![[embeds]] and ![](relative.png)): lower-case file name -> [paths].
 const attachments = new Map();
 export const IMAGE_EXT = /\.(png|jpe?g|gif|webp|avif)$/i;
+export const MEDIA_EXT = /\.(mp3|m4a|ogg|oga|wav|flac|webm|mp4|m4v|mov|ogv|pdf)$/i;
+const ATTACH_EXT = /\.(png|jpe?g|gif|webp|avif|mp3|m4a|ogg|oga|wav|flac|webm|mp4|m4v|mov|ogv|pdf)$/i;
 let generation = 0;
 let resolver = null;
 
@@ -21,8 +23,16 @@ export const gen = () => generation;
 export const all = () => entries;
 export const get = (p) => entries.get(p);
 
+// Bump when what the indexer extracts changes, so every file is read again once (3: aliases, links in front-matter, comments).
+const INDEX_FORMAT = '3';
 function load() {
 	if (entries.size) return;
+	const db = open();
+	const f = db.prepare("SELECT v FROM kv WHERE k = 'index-format'").get();
+	if (f?.v !== INDEX_FORMAT) {
+		db.exec('DELETE FROM entries; DELETE FROM fts; DELETE FROM links;');
+		db.prepare("INSERT INTO kv (k, v) VALUES ('index-format', ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v").run(INDEX_FORMAT);
+	}
 	for (const r of open().prepare('SELECT * FROM entries').all()) entries.set(r.path, parseRow(r));
 }
 function parseRow(r) {
@@ -41,7 +51,7 @@ function walk(dir, rel, out, manifests, ignore, images) {
 		if (d.isDirectory()) { walk(abs, r, out, manifests, ignore, images); continue; }
 		if (!d.isFile()) continue;
 		if (name === '.manifest.json') { manifests.push(r); continue; }
-		if (IMAGE_EXT.test(name)) { images.push(r); continue; }
+		if (ATTACH_EXT.test(name)) { images.push(r); continue; }
 		if (!isTextDoc(name)) continue;
 		out.push(r);
 	}
@@ -96,7 +106,7 @@ export function update() {
 		changed.push({
 			path: rel, kind: md ? 'note' : 'text', is_dir: false, title: titleFor(rel, fm, body), size: st.size, mtime: Math.round(st.mtimeMs),
 			hash: sha256(text).slice(0, 16), fm, tags, origin: origins.get(rel) || (typeof fm.origin === 'string' ? fm.origin : ''), meta, body,
-			links: md ? [...wikiTargets(body).map((raw) => ({ raw, kind: 'wiki' })), ...mdLinkTargets(body).map((raw) => ({ raw, kind: 'md' }))] : [],
+			links: md ? (() => { const b = stripComments(body); return [...wikiTargets(b).map((raw) => ({ raw, kind: 'wiki' })), ...mdLinkTargets(b).map((raw) => ({ raw, kind: 'md' })), ...fmLinkTargets(fm).map((raw) => ({ raw, kind: 'wiki' }))]; })() : [],
 		});
 	}
 
@@ -154,6 +164,11 @@ function buildResolver() {
 		const t = e.title.toLowerCase();
 		if (!byName.has('title:' + t)) byName.set('title:' + t, []);
 		byName.get('title:' + t).push(e.path);
+		for (const a of fmAliases(e.fm)) {
+			const k = 'alias:' + a.toLowerCase();
+			if (!byName.has(k)) byName.set(k, []);
+			byName.get(k).push(e.path);
+		}
 	}
 	return byName;
 }
@@ -176,6 +191,7 @@ export function resolveWiki(target, from) {
 		const tail = lower.replace(/\.(md|markdown|mdx)$/, '');
 		cands = cands.filter((c) => { const lc = c.toLowerCase().replace(/\.(md|markdown|mdx)$/, ''); return lc === tail || lc.endsWith('/' + tail); });
 	}
+	if (!cands.length) cands = resolver.get('alias:' + lower) || [];
 	if (!cands.length) cands = resolver.get('title:' + lower) || [];
 	if (!cands.length) return null;
 	if (cands.length === 1) return cands[0];
@@ -214,16 +230,19 @@ export function backlinkRows(p) {
 export function outlinkRows(p) {
 	return open().prepare('SELECT DISTINCT dst FROM links WHERE src = ? AND dst IS NOT NULL').all(p).map((r) => r.dst);
 }
+export function outlinkDetail(p) {
+	return open().prepare('SELECT raw, dst, kind FROM links WHERE src = ?').all(p);
+}
 export function allLinks() {
 	return open().prepare('SELECT DISTINCT src, dst FROM links WHERE dst IS NOT NULL AND src != dst').all();
 }
 export function bump() { generation++; }
 
 /** An image a note refers to: ![[name.png]] (by name, nearest first) or ![](relative/path.png). */
-export function resolveImage(target, from, embed) {
+export function resolveImage(target, from, embed, re = IMAGE_EXT) {
 	let t = String(target).split('|')[0].split('#')[0].trim();
 	try { t = decodeURIComponent(t); } catch { /* keep */ }
-	if (!t || !IMAGE_EXT.test(t) || /^[a-z][a-z0-9+.-]*:/i.test(t)) return null;
+	if (!t || !re.test(t) || /^[a-z][a-z0-9+.-]*:/i.test(t)) return null;
 	if (!embed || t.includes('/')) {
 		const p = embed ? path.posix.normalize(t.replace(/^\/+/, '')) : path.posix.normalize(path.posix.join(path.posix.dirname(from || ''), t));
 		if (p.startsWith('..') || p.startsWith('/')) return null;
@@ -236,5 +255,7 @@ export function resolveImage(target, from, embed) {
 	const fd = path.posix.dirname(from || '');
 	return [...list].sort((a, b) => (path.posix.dirname(a) === fd ? 0 : 1) - (path.posix.dirname(b) === fd ? 0 : 1) || a.length - b.length)[0];
 }
+/** Audio, video or PDF a note embeds with ![[name.ext]]. */
+export const resolveMedia = (target, from) => resolveImage(target, from, true, MEDIA_EXT);
 export const attachmentPaths = () => [...attachments.values()].flat();
 export const isAttachment = (p) => (attachments.get(String(p).split('/').pop().toLowerCase()) || []).includes(p);

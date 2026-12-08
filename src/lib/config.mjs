@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const VERSION = '2026.12.8';
+export const VERSION = '2026.12.12';
 export const HOME = os.homedir();
 // NOTES_ROOT is set by app/launcher.mjs (the downloadable layout keeps data next to the app).
 export const ROOT = process.env.NOTES_ROOT || '';

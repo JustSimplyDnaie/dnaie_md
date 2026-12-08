@@ -63,6 +63,11 @@ const authorOf = (who) => `${String(who.name || 'Someone').replace(/[<>\n]/g, ''
 export function commit(paths, message, who) {
 	if (!enabled()) return Promise.resolve(null);
 	return serial(() => withLockRetry(async () => {
+		// A path that is neither on disk nor tracked (e.g. a file deleted before it was ever committed) would make
+		// git refuse the whole pathspec, so leave such paths out.
+		const tracked = new Set((await git(['ls-files', '-z', '--', ...paths])).split('\0').filter(Boolean));
+		paths = paths.filter((p) => tracked.has(p) || fs.existsSync(path.join(VAULT, p)));
+		if (!paths.length) return null;
 		await git(['add', '-A', '--', ...paths]);
 		const st = await git(['status', '--porcelain', '--', ...paths]);
 		if (!st.trim()) return null;

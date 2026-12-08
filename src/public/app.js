@@ -16,6 +16,7 @@ const BUILD = VERSION.split('+')[1] || '';
 const icon = (n, cls = '') => `<svg class="${cls}" aria-hidden="true"><use href="/static/icons.svg?v=${BUILD}#${n}"/></svg>`;
 const main = $('#main');
 let me = null;
+let editorApi = null; // set while the editor is open (for the palette, hotkeys and the slash menu)
 let current = { path: '' };
 
 function fmtDate(ms) {
@@ -147,7 +148,7 @@ async function renderSide() {
 			body.innerHTML = `<ul class="side-list">${items.map((e) => `<li><a href="${noteUrl(e.path)}">${esc(e.title)}<small>${esc(e.path)} · ${fmtDate(e.mtime)}</small></a></li>`).join('')}</ul>`;
 		} else {
 			const { tags } = await api('/api/v1/tags');
-			body.innerHTML = tags.length ? `<ul class="side-list">${tags.slice(0, 300).map((t) => `<li><a href="/tags/${enc(t.tag)}">#${esc(t.tag)} <small>${t.count} note${t.count === 1 ? '' : 's'}</small></a></li>`).join('')}</ul>` : '<p class="muted pad">No tags yet.</p>';
+			body.innerHTML = tags.length ? tagTree(tags) : '<p class="muted pad">No tags yet.</p>';
 		}
 		markActive();
 	} catch (e) { body.innerHTML = `<p class="err pad">${esc(e.message)}</p>`; }
@@ -167,6 +168,30 @@ $('#sideBody').addEventListener('click', async (e) => {
 	}
 	store.set('expanded', [...expanded].slice(-200));
 });
+// Nested tags (#a/b) as a tree: each level links to its tag page and folds open.
+function tagTree(tags) {
+	const root = { kids: new Map() };
+	for (const t of tags.slice(0, 1000)) {
+		let node = root, full = '';
+		for (const part of t.tag.split('/')) {
+			full = full ? full + '/' + part : part;
+			if (!node.kids.has(part)) node.kids.set(part, { name: part, full, count: 0, own: 0, kids: new Map() });
+			node = node.kids.get(part); node.count += t.count;
+		}
+		node.own = t.count;
+	}
+	const open = new Set(store.get('tagsOpen', []));
+	const draw = (n) => [...n.kids.values()].sort((a, b) => b.count - a.count || a.name.localeCompare(b.name)).map((k) => {
+		const link = `<a href="/tags/${enc(k.full)}">#${esc(k.name)} <small>${k.count}</small></a>`;
+		return k.kids.size ? `<li><details class="tag-node" data-tag="${esc(k.full)}"${open.has(k.full) ? ' open' : ''}><summary aria-label="Show tags inside #${esc(k.full)}"></summary>${link}<ul>${draw(k)}</ul></details></li>` : `<li class="tag-leaf">${link}</li>`;
+	}).join('');
+	return `<ul class="side-list tag-tree">${draw(root)}</ul>`;
+}
+$('#sideBody').addEventListener('toggle', (e) => {
+	const d = e.target.closest?.('details.tag-node'); if (!d) return;
+	const open = new Set(store.get('tagsOpen', [])); if (d.open) open.add(d.dataset.tag); else open.delete(d.dataset.tag);
+	store.set('tagsOpen', [...open].slice(-200));
+}, true);
 function markActive() {
 	$$('#sideBody .t-row.active').forEach((x) => x.classList.remove('active'));
 	if (current.path) $$('#sideBody a.t-row').forEach((a) => { if (a.dataset.path === current.path) { a.classList.add('active'); a.setAttribute('aria-current', 'page'); } });
@@ -193,6 +218,9 @@ const routes = [
 	[/^\/edit\/(.+)$/, (m) => viewEdit(decodePath(m[1]))],
 	[/^\/new$/, () => viewEdit(null)],
 	[/^\/history\/(.+)$/, (m) => viewHistory(decodePath(m[1]))],
+	[/^\/random$/, viewRandom],
+	[/^\/today$/, () => viewDaily('')],
+	[/^\/daily\/(\d{4}-\d{2}-\d{2})$/, (m) => viewDaily(m[1])],
 ];
 function decodePath(s) { return s.split('/').map((x) => { try { return decodeURIComponent(x); } catch { return x; } }).join('/'); }
 let leaveGuard = null;
@@ -205,6 +233,7 @@ async function navigate(url, { replace = false } = {}) {
 async function render() {
 	const path = location.pathname;
 	current = { path: '' };
+	editorApi = null;
 	stopGraphs();
 	if (narrow()) drawer(false);
 	for (const [re, fn] of routes) {
@@ -300,13 +329,15 @@ async function viewNote(p) {
 			${me.history ? `<a class="btn small" href="/history/${enc(p)}">${icon('history')} History</a>` : ''}
 			<button class="btn small" id="copyPath" title="Copy the path for an AI or a link">${icon('copy')} Copy</button>
 		</div></div>
-		<div class="meta-line">${visChip}${n.readOnly ? `<span class="chip" title="${esc(n.origin || '')}">Copy from ${esc(p.split('/')[1] || 'a source')}, read-only</span>` : ''}<span>Updated ${fmtDate(n.mtime)}</span><span>${fmtSize(n.size)}</span>${(n.tags || []).map((t) => `<a class="tag" href="/tags/${enc(t)}">#${esc(t)}</a>`).join(' ')}</div>
+		${n.daily ? `<nav class="daily-nav" aria-label="Daily notes"><a class="btn small" href="/daily/${n.daily.prev}" rel="prev" title="Previous day">&larr; ${esc(n.daily.prev)}</a><a class="btn small" href="/today">Today</a><a class="btn small" href="/daily/${n.daily.next}" rel="next" title="Next day">${esc(n.daily.next)} &rarr;</a></nav>` : ''}
+		<div class="meta-line">${visChip}${n.readOnly ? `<span class="chip" title="${esc(n.origin || '')}">Copy from ${esc(p.split('/')[1] || 'a source')}, read-only</span>` : ''}<span>Updated ${fmtDate(n.mtime)}</span>${n.count ? `<span class="wc" title="${n.count.characters} characters">${n.count.words} word${n.count.words === 1 ? '' : 's'} · ${n.count.minutes} min read</span>` : `<span>${fmtSize(n.size)}</span>`}${(n.tags || []).map((t) => `<a class="tag" href="/tags/${enc(t)}">#${esc(t)}</a>`).join(' ')}</div>
 		${fm}
-		<div class="prose" id="noteBody">${n.html}</div>
+		<div class="prose${(n.cssclasses || []).map((c) => ' ' + esc(c)).join('')}" id="noteBody">${n.html}</div>
 	</article>
 	<aside class="note-side" aria-label="About this note">
 		${outline.length > 1 ? `<section class="panel"><h2>On this page</h2><ul>${outline.map((h) => `<li><a class="lv${h.level}" href="#${esc(h.id)}">${esc(h.text)}</a></li>`).join('')}</ul></section>` : ''}
-		<section class="panel"><h2>Backlinks (${bl.items.length + bl.privateCount})</h2><ul>${bl.items.map((b) => `<li><a href="${noteUrl(b.path)}">${esc(b.title)}<span class="snip">${esc(b.path)}</span></a></li>`).join('')}${bl.privateCount ? `<li class="private-stub">${bl.privateCount === 1 ? 'A private note' : bl.privateCount + ' private notes'} also link${bl.privateCount === 1 ? 's' : ''} here</li>` : ''}${!bl.items.length && !bl.privateCount ? '<li class="empty muted">No notes link here yet.</li>' : ''}</ul></section>
+		<section class="panel"><h2>Backlinks (${bl.items.length + bl.privateCount})</h2><ul>${bl.items.map((b) => `<li><a href="${noteUrl(b.path)}">${esc(b.title)}<span class="snip">${esc(b.path)}</span></a>${b.context ? `<p class="ctx">${b.context}</p>` : ''}</li>`).join('')}${bl.privateCount ? `<li class="private-stub">${bl.privateCount === 1 ? 'A private note' : bl.privateCount + ' private notes'} also link${bl.privateCount === 1 ? 's' : ''} here</li>` : ''}${!bl.items.length && !bl.privateCount ? '<li class="empty muted">No notes link here yet.</li>' : ''}</ul></section>
+		<section class="panel" id="outPanel"><h2>Outgoing links</h2><ul><li class="empty muted">Looking…</li></ul></section>
 		<section class="panel" id="unlinkedPanel"><h2>Unlinked mentions</h2><ul><li class="empty muted">Looking…</li></ul></section>
 		<section class="panel"><h2>Links</h2><canvas class="mini-graph" id="miniGraph" aria-label="Notes linked to and from this note"></canvas></section>
 		${n.origin ? `<section class="panel"><h2>Source</h2><p class="muted">${esc(n.origin)}</p></section>` : ''}
@@ -314,24 +345,86 @@ async function viewNote(p) {
 	$('#copyPath').addEventListener('click', async () => {
 		try { await navigator.clipboard.writeText(location.origin + '/api/v1/raw?path=' + encodeURIComponent(p)); toast('Raw markdown link copied'); } catch { toast(p); }
 	});
-	api('/api/v1/unlinked?path=' + encodeURIComponent(p)).then(({ items }) => {
-		const ul = $('#unlinkedPanel ul'); if (!ul) return;
-		ul.innerHTML = items.length ? items.map((u) => `<li><a href="${noteUrl(u.path)}">${esc(u.title)}<span class="snip">${u.snippet}</span></a></li>`).join('') : '<li class="empty muted">None found.</li>';
+	if (n.html.includes('<math')) mathCss();
+	fillQueries($('#noteBody'));
+	// Tasks: the owner (or an editor) ticks them here; the file changes and a history entry is made.
+	$('#noteBody').addEventListener('change', async (e) => {
+		const box = e.target.closest('input.task'); if (!box || box.disabled || box.closest('.embed')) return;
+		box.disabled = true;
+		try {
+			const r = await api('/api/v1/note/task', { method: 'POST', body: { path: p, index: Number(box.dataset.task), line: Number(box.dataset.line), baseHash: n.hash, done: box.checked } });
+			n.hash = r.hash; box.closest('li')?.setAttribute('data-status', r.status);
+		} catch (err) { box.checked = !box.checked; toast(err.status === 409 ? 'This note changed elsewhere; reload to see it' : err.message); }
+		box.disabled = false;
+	});
+	api('/api/v1/outgoing?path=' + encodeURIComponent(p)).then(({ items, privateCount }) => {
+		const ul = $('#outPanel ul'); if (!ul) return;
+		ul.innerHTML = items.map((o) => o.missing
+			? `<li class="out-missing"><span>${esc(o.raw)}</span> <a class="btn small" href="/new?title=${encodeURIComponent(o.raw.split('/').pop())}">Create</a></li>`
+			: `<li><a href="${noteUrl(o.path)}">${esc(o.title)}<span class="snip">${esc(o.path)}</span></a></li>`).join('')
+			+ (privateCount ? `<li class="private-stub">${privateCount === 1 ? 'A private note' : privateCount + ' private notes'}</li>` : '')
+			|| '<li class="empty muted">No links from this note.</li>';
 	}).catch(() => {});
+	const loadUnlinked = () => api('/api/v1/unlinked?path=' + encodeURIComponent(p)).then(({ items }) => {
+		const ul = $('#unlinkedPanel ul'); if (!ul) return;
+		ul.innerHTML = items.length ? items.map((u) => `<li><a href="${noteUrl(u.path)}">${esc(u.title)}<span class="snip">${u.snippet}</span></a>${u.writable ? `<button class="btn small link-it" data-src="${esc(u.path)}" title="Turn this mention into a link">Link</button>` : ''}</li>`).join('') : '<li class="empty muted">None found.</li>';
+	}).catch(() => {});
+	loadUnlinked();
+	$('#unlinkedPanel').addEventListener('click', async (e) => {
+		const b = e.target.closest('button.link-it'); if (!b) return;
+		b.disabled = true;
+		try { await api('/api/v1/note/link-mention', { method: 'POST', body: { path: b.dataset.src, target: p } }); toast('Linked'); render(); } catch (err) { b.disabled = false; toast(err.message); }
+	});
 	api('/api/v1/graph?depth=1&path=' + encodeURIComponent(p)).then((g) => { const c = $('#miniGraph'); if (c) forceGraph(c, g, { center: p, mini: true }); }).catch(() => {});
+}
+
+const localIso = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+const localNow = () => { const d = new Date(); return localIso(d) + 'T' + String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'); };
+// /today and /daily/YYYY-MM-DD: open that day's note, making it from the daily template the first time.
+async function viewDaily(date) {
+	const r = await api('/api/v1/daily', { method: 'POST', body: { date: date || localIso(), now: localNow(), create: !!me.editor } });
+	if (r.exists === false) { main.innerHTML = `<h1 class="page-title">${esc(r.date)}</h1><p class="muted">There is no daily note for this day yet.</p><p><a class="btn" href="/daily/${r.prev}">&larr; ${esc(r.prev)}</a> <a class="btn" href="/daily/${r.next}">${esc(r.next)} &rarr;</a></p>`; return; }
+	history.replaceState({}, '', noteUrl(r.path));
+	if (r.created) renderSide();
+	await render();
+}
+async function viewRandom() {
+	const r = await api('/api/v1/random');
+	history.replaceState({}, '', noteUrl(r.path));
+	await render();
+}
+// ```query blocks: results come from the search API, so they only ever list what this viewer may read.
+function fillQueries(root) {
+	for (const box of $$('.query-block', root)) {
+		const q = box.dataset.query || '';
+		api('/api/v1/search?limit=50&q=' + encodeURIComponent(q)).then((r) => {
+			box.innerHTML = `<p class="qb-head">${icon('search')} <a href="/search?q=${encodeURIComponent(q)}">${esc(q)}</a> <small>${r.total} result${r.total === 1 ? '' : 's'}</small></p>${r.error ? `<p class="err">${esc(r.error)}</p>` : ''}<ul class="results">${r.results.map((e) => resultRow(e)).join('')}</ul>`;
+		}).catch((e) => { box.innerHTML = `<p class="err">${esc(e.message)}</p>`; });
+	}
+}
+// Temml's stylesheet and font, loaded only for notes that have maths.
+function mathCss() {
+	if ($('link[data-temml]')) return;
+	const l = document.createElement('link'); l.rel = 'stylesheet'; l.href = '/static/vendor/temml@0.14.0/Temml-Local.css'; l.dataset.temml = '1';
+	document.head.appendChild(l);
 }
 
 async function viewSearch() {
 	const q = new URLSearchParams(location.search).get('q') || '';
 	document.title = (q ? q + ' · ' : '') + 'Search · dnaie_md';
-	main.innerHTML = `<h1 class="page-title">Search</h1><form class="search-box" role="search"><input type="search" name="q" value="${esc(q)}" placeholder="Words, &quot;a phrase&quot;, file names…" aria-label="Search the vault" autocomplete="off" enterkeyhint="search"><button class="btn primary">Search</button></form><div id="sr"></div>`;
+	const sort = new URLSearchParams(location.search).get('sort') || '';
+	main.innerHTML = `<h1 class="page-title">Search</h1><form class="search-box" role="search"><input type="search" name="q" value="${esc(q)}" placeholder="Words, &quot;a phrase&quot;, tag:#x, path:, line:( ), [prop:value], /regex/…" aria-label="Search the vault" autocomplete="off" enterkeyhint="search"><button class="btn primary">Search</button></form>
+		<div class="search-opts"><label for="srSort">Sort</label><select id="srSort" name="sort">${[['', 'Best match'], ['modified', 'Changed, newest first'], ['modified-old', 'Changed, oldest first'], ['name', 'Name, A to Z'], ['name-desc', 'Name, Z to A']].map(([v, l]) => `<option value="${v}"${v === sort ? ' selected' : ''}>${l}</option>`).join('')}</select>
+		<details class="search-help"><summary>Search syntax</summary><p class="help"><code>"exact phrase"</code> <code>-word</code> <code>a OR b</code> <code>( )</code> <code>file:</code> <code>path:</code> <code>content:</code> <code>tag:#x</code> <code>line:(a b)</code> <code>block:( )</code> <code>section:( )</code> <code>task:</code> <code>task-todo:</code> <code>task-done:</code> <code>match-case:</code> <code>[property]</code> <code>[property:value]</code> <code>[n:&lt;5]</code> <code>/regex/</code>. Put a <code>\`\`\`query</code> block in a note to keep a live search there.</p></details></div><div id="sr"></div>`;
 	const form = $('form', main);
-	form.addEventListener('submit', (e) => { e.preventDefault(); navigate('/search?q=' + encodeURIComponent(form.q.value.trim()), { replace: true }); });
+	const go2 = () => navigate('/search?q=' + encodeURIComponent(form.q.value.trim()) + ($('#srSort').value ? '&sort=' + $('#srSort').value : ''), { replace: true });
+	form.addEventListener('submit', (e) => { e.preventDefault(); go2(); });
+	$('#srSort').addEventListener('change', go2);
 	if (!q) { form.q.focus(); $('#sr').innerHTML = '<p class="muted">Search every note, doc and file name. Locked items are found by name only.</p>'; return; }
 	let offset = 0;
 	const sr = $('#sr');
 	const more = async () => {
-		const r = await api(`/api/v1/search?limit=30&offset=${offset}&q=${encodeURIComponent(q)}`);
+		const r = await api(`/api/v1/search?limit=30&offset=${offset}&q=${encodeURIComponent(q)}${sort ? '&sort=' + sort : ''}`);
 		if (offset === 0) sr.innerHTML = `<p class="muted">${r.total} result${r.total === 1 ? '' : 's'}${r.error ? ' · ' + esc(r.error) : ''}</p><ul class="results" id="srl"></ul>`;
 		$('#srl').insertAdjacentHTML('beforeend', r.results.map((e) => resultRow(e)).join(''));
 		offset += r.results.length;
@@ -507,14 +600,24 @@ async function viewEdit(p) {
 			<button class="fmt" data-f="t" title="Task" aria-label="Task">&#9744;</button>
 			<button class="fmt" data-f="c" title="Code" aria-label="Code">&lt;/&gt;</button>
 			<button class="fmt" data-f="q" title="Callout" aria-label="Callout">!</button>
-			<button class="fmt" data-f="img" title="Add an image (or paste / drop one)" aria-label="Add an image">${icon('image')}</button><input type="file" id="edFile" accept="image/png,image/jpeg,image/gif,image/webp,image/avif" hidden>
+			<button class="fmt" data-f="ul" title="Bullet list" aria-label="Bullet list">&bull;</button>
+			<button class="fmt" data-f="ol" title="Numbered list" aria-label="Numbered list">1.</button>
+			<button class="fmt" data-f="in" title="Indent" aria-label="Indent">&rarr;</button>
+			<button class="fmt" data-f="out" title="Outdent" aria-label="Outdent">&larr;</button>
+			<button class="fmt" data-f="link" title="Web link" aria-label="Web link">( )</button>
+			<button class="fmt" data-f="tag" title="Tag" aria-label="Tag">#</button>
+			<button class="fmt" data-f="date" title="Today's date" aria-label="Insert today's date">D</button>
+			<button class="fmt" data-f="undo" title="Undo" aria-label="Undo">&#8630;</button>
+			<button class="fmt" data-f="redo" title="Redo" aria-label="Redo">&#8631;</button>
+			<button class="fmt" data-f="tpl" title="Insert a template" aria-label="Insert a template">{ }</button>
+			<button class="fmt" data-f="img" title="Attach an image, audio, video or PDF (or paste / drop one)" aria-label="Attach a file">${icon('image')}</button><input type="file" id="edFile" accept="image/png,image/jpeg,image/gif,image/webp,image/avif,audio/*,video/mp4,video/webm,video/quicktime,application/pdf" hidden>
 			<span class="sp"></span>
 			<button class="btn small only-narrow" id="edPrev" aria-pressed="false">Preview</button>
 			${p ? '<button class="btn small danger" id="edDel">Delete</button>' : ''}
 			<a class="btn small" href="${p ? noteUrl(p) : '/'}" id="edCancel">Cancel</a>
 			<button class="btn small primary" id="edSave" title="Save (Ctrl S)">Save</button>
 		</div>
-		<div class="ed-status" id="edStatus" role="status"></div>
+		<div class="ed-status" id="edStatus" role="status"></div><div class="ed-count" id="edCount" aria-live="off"></div>
 		<div class="ed-panes" id="edPanes"><textarea class="ed-text" id="edText" spellcheck="true" aria-label="Markdown">${esc(content)}</textarea><div class="ed-preview prose" id="edPreview" aria-label="Preview"></div></div>
 	</div>`;
 	const ta = $('#edText'), status = $('#edStatus');
@@ -531,13 +634,27 @@ async function viewEdit(p) {
 		clearTimeout(pt);
 		pt = setTimeout(async () => {
 			const box = $('#edPreview'); if (!box || (narrow() && !$('#edPanes').classList.contains('preview'))) return;
-			try { const r = await api('/api/v1/preview', { method: 'POST', body: { path: $('#edPath').value, content: ta.value } }); box.innerHTML = r.html; } catch (e) { box.innerHTML = `<p class="err">${esc(e.message)}</p>`; }
+			try { const r = await api('/api/v1/preview', { method: 'POST', body: { path: $('#edPath').value, content: ta.value } }); box.innerHTML = r.html; if (r.html.includes('<math')) mathCss(); } catch (e) { box.innerHTML = `<p class="err">${esc(e.message)}</p>`; }
 		}, 350);
 	};
 	preview();
 	let dt = 0;
+	// Live word count (selection-aware), counted like the server does: no front-matter, comments or code.
+	const countWords = (t) => {
+		t = t.replace(/^---\n[\s\S]*?\n(?:---|\.\.\.)\n/, '').replace(/%%[\s\S]*?(%%|$)/g, ' ').replace(/(`{3,}|~{3,})[\s\S]*?(\1|$)/g, ' ').replace(/`[^`\n]*`/g, ' ')
+			.replace(/!?\[\[([^\]|]*\|)?([^\]]*)\]\]/g, '$2').replace(/\]\([^)]*\)/g, ']').replace(/[#>*_=~\[\]|-]+/g, ' ');
+		return { w: (t.match(/[\p{L}\p{N}][\p{L}\p{N}'’_.-]*/gu) || []).length, c: t.replace(/\s+/g, ' ').trim().length };
+	};
+	const showCount = () => {
+		const el = $('#edCount'); if (!el) return;
+		const sel = ta.selectionEnd > ta.selectionStart ? ta.value.slice(ta.selectionStart, ta.selectionEnd) : '';
+		const k = countWords(sel || ta.value);
+		el.textContent = `${sel ? 'Selected: ' : ''}${k.w} word${k.w === 1 ? '' : 's'} · ${k.c} characters`;
+	};
+	showCount();
+	document.addEventListener('selectionchange', () => { if (document.activeElement === ta) showCount(); });
 	ta.addEventListener('input', () => {
-		dirty = true; preview();
+		dirty = true; preview(); showCount();
 		clearTimeout(dt); dt = setTimeout(() => store.set(draftKey, { content: ta.value, at: Date.now() }), 800);
 		autocomplete();
 	});
@@ -550,16 +667,82 @@ async function viewEdit(p) {
 	const linePrefix = (pre) => { const s = ta.selectionStart; const ls = ta.value.lastIndexOf('\n', s - 1) + 1; ta.setRangeText(pre, ls, ls, 'end'); ta.focus(); ta.dispatchEvent(new Event('input')); };
 	$$('.fmt').forEach((b) => b.addEventListener('click', () => ({
 		b: () => wrap('**', '**', 'bold'), i: () => wrap('*', '*', 'italic'), h: () => linePrefix('## '), w: () => wrap('[[', ']]', 'Note name'),
-		t: () => linePrefix('- [ ] '), c: () => wrap('`', '`', 'code'), q: () => linePrefix('> [!note] '), img: () => $('#edFile').click(),
+		t: () => linePrefix('- [ ] '), c: () => wrap('`', '`', 'code'), q: () => linePrefix('> [!note] '), img: () => $('#edFile').click(), tpl: () => insertTemplate(),
+		ul: () => linePrefix('- '), ol: () => linePrefix('1. '), in: () => indent(1), out: () => indent(-1), link: () => wrap('[', '](https://)', 'text'), tag: () => wrap('#', '', ''),
+		date: () => wrap(localIso(), '', ''), undo: () => undoRedo(-1), redo: () => undoRedo(1),
 	})[b.dataset.f]()));
+	// Indent / outdent the current line(s) by a tab.
+	const indent = (dir) => {
+		const s0 = ta.value.lastIndexOf('\n', ta.selectionStart - 1) + 1; let e0 = ta.value.indexOf('\n', ta.selectionEnd); if (e0 < 0) e0 = ta.value.length;
+		const block = ta.value.slice(s0, e0).split('\n').map((l) => (dir > 0 ? '\t' + l : l.replace(/^(\t| {1,4})/, ''))).join('\n');
+		ta.setRangeText(block, s0, e0, 'select'); ta.focus(); ta.dispatchEvent(new Event('input'));
+	};
+	// Undo / redo for the toolbar (phone keyboards have no Ctrl Z): snapshots taken as you type.
+	const hist = { list: [{ v: ta.value, s: 0 }], at: 0, t: 0, applying: false };
+	const snap = () => { if (hist.applying) return; clearTimeout(hist.t); hist.t = setTimeout(() => { if (hist.list[hist.at].v === ta.value) return; hist.list = hist.list.slice(0, hist.at + 1); hist.list.push({ v: ta.value, s: ta.selectionStart }); if (hist.list.length > 200) hist.list.shift(); hist.at = hist.list.length - 1; }, 400); };
+	const undoRedo = (d) => {
+		clearTimeout(hist.t);
+		if (hist.list[hist.at].v !== ta.value) { hist.list = hist.list.slice(0, hist.at + 1); hist.list.push({ v: ta.value, s: ta.selectionStart }); hist.at = hist.list.length - 1; }
+		const n = hist.at + d; if (n < 0 || n >= hist.list.length) return;
+		hist.at = n; hist.applying = true; ta.value = hist.list[n].v; ta.focus(); ta.setSelectionRange(hist.list[n].s, hist.list[n].s); ta.dispatchEvent(new Event('input')); hist.applying = false;
+	};
+	ta.addEventListener('input', snap);
+	// Phone: keep the toolbar just above the on-screen keyboard while typing (visualViewport, CSSOM only).
+	const bar = $('.ed-bar', main);
+	const pin = () => {
+		const vv = window.visualViewport;
+		if (!narrow() || document.activeElement !== ta || !vv) { bar.classList.remove('kb-pinned'); bar.style.removeProperty('bottom'); main.classList.remove('kb-open'); return; }
+		bar.classList.add('kb-pinned'); main.classList.add('kb-open');
+		bar.style.bottom = Math.max(0, window.innerHeight - (vv.height + vv.offsetTop)) + 'px';
+	};
+	ta.addEventListener('focus', pin); ta.addEventListener('blur', () => setTimeout(pin, 120));
+	window.visualViewport?.addEventListener('resize', pin); window.visualViewport?.addEventListener('scroll', pin);
+	// Slash menu: "/" at the start of a line or after a space opens the insert menu (never mid-word, like a/b).
+	const SLASH = [
+		['Heading 1', '# '], ['Heading 2', '## '], ['Heading 3', '### '], ['Bullet list', '- '], ['Numbered list', '1. '], ['Task', '- [ ] '], ['Callout', '> [!note] '], ['Quote', '> '],
+		['Code block', '```\n', '\n```'], ['Maths block', '$$\n', '\n$$'], ['Table', '| Column | Column |\n| --- | --- |\n| ', ' |  |'], ['Divider', '---\n'], ['Link to a note', '[[', ']]'], ['Embed a note', '![[', ']]'],
+		['Highlight', '==', '=='], ['Footnote', '[^1]', ''], ['Today\'s date', () => localIso()], ['Template…', () => { insertTemplate(); return ''; }], ['Attach a file…', () => { $('#edFile').click(); return ''; }],
+	];
+	const sm = { el: null, start: -1, items: [], sel: 0 };
+	const smHide = () => { if (sm.el) sm.el.hidden = true; sm.start = -1; };
+	const smDraw = () => { sm.el.innerHTML = sm.items.map((it, i) => `<button type="button" role="option" aria-selected="${i === sm.sel}" data-i="${i}">${esc(it[0])}</button>`).join(''); sm.el.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' }); };
+	const smPick = (it) => {
+		const end = ta.selectionStart; ta.setRangeText('', sm.start, end, 'end'); smHide();
+		const pre = typeof it[1] === 'function' ? it[1]() : it[1];
+		if (pre) wrap(pre, it[2] || '', ''); else { ta.focus(); ta.dispatchEvent(new Event('input')); }
+	};
+	const slash = () => {
+		const pos = ta.selectionStart, before = ta.value.slice(0, pos);
+		const m2 = /(^|[\s])\/([\p{L}\p{N} ]{0,20})$/u.exec(before);
+		if (!m2 || /\s\s$/.test(before) || (m2[2].endsWith(' ') && !SLASH.some((x) => x[0].toLowerCase().startsWith(m2[2].toLowerCase())))) return smHide();
+		sm.start = pos - m2[2].length - 1;
+		const qq = m2[2].toLowerCase().trim();
+		sm.items = SLASH.filter((x) => !qq || x[0].toLowerCase().includes(qq)); sm.sel = 0;
+		if (!sm.items.length) return smHide();
+		if (!sm.el) { sm.el = document.createElement('div'); sm.el.className = 'ac slash'; sm.el.setAttribute('role', 'listbox'); sm.el.setAttribute('aria-label', 'Insert'); $('#edPanes').appendChild(sm.el); sm.el.addEventListener('mousedown', (e) => { const b = e.target.closest('button[data-i]'); if (b) { e.preventDefault(); smPick(sm.items[Number(b.dataset.i)]); } }); }
+		const { x, y } = caretXY(); sm.el.style.left = Math.max(0, x) + 'px'; sm.el.style.top = (ta.offsetTop + y) + 'px';
+		sm.el.hidden = false; smDraw();
+	};
+	ta.addEventListener('input', slash);
+	ta.addEventListener('keydown', (e) => {
+		if (!sm.el || sm.el.hidden) return;
+		if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); e.stopImmediatePropagation(); sm.sel = (sm.sel + (e.key === 'ArrowDown' ? 1 : -1) + sm.items.length) % sm.items.length; smDraw(); }
+		else if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); e.stopImmediatePropagation(); smPick(sm.items[sm.sel]); }
+		else if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); smHide(); }
+	}, true);
+	ta.addEventListener('blur', () => setTimeout(smHide, 150));
 	// Images: upload (button, paste or drop) and insert an embed where the cursor is.
-	const upload = async (file) => {
-		if (!file || !/^image\/(png|jpeg|gif|webp|avif)$/.test(file.type)) { toast('Only png, jpg, gif, webp or avif images'); return; }
-		const ext = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp', 'image/avif': 'avif' }[file.type];
-		const name = (file.name && /\.[a-z0-9]+$/i.test(file.name) ? file.name.replace(/\.[a-z0-9]+$/i, '') : 'image-' + new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')) + '.' + ext;
+	const TYPES = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp', 'image/avif': 'avif', 'audio/mpeg': 'mp3', 'audio/mp4': 'm4a', 'audio/x-m4a': 'm4a',
+		'audio/ogg': 'ogg', 'audio/wav': 'wav', 'audio/x-wav': 'wav', 'audio/flac': 'flac', 'audio/webm': 'webm', 'video/webm': 'webm', 'video/mp4': 'mp4', 'video/quicktime': 'mov', 'application/pdf': 'pdf' };
+	const upload = async (file, { pasted = false } = {}) => {
+		const ext = file && TYPES[file.type];
+		if (!ext) { toast('Images, audio, video or PDF files only'); return; }
+		// Pasted images are named the way Obsidian names them: "Pasted image 20261208221500.png".
+		const stamp = new Date().toISOString().replace(/\D/g, '').slice(0, 14);
+		const name = (pasted || !file.name || !/\.[a-z0-9]+$/i.test(file.name) ? (file.type.startsWith('image/') ? 'Pasted image ' : 'Attachment ') + stamp : file.name.replace(/\.[a-z0-9]+$/i, '')) + '.' + ext;
 		status.textContent = 'Uploading ' + name + '…';
 		try {
-			const r = await fetch('/api/v1/upload?name=' + encodeURIComponent(name), { method: 'POST', headers: { 'Content-Type': file.type, 'X-CSRF-Token': me.csrf || '' }, body: file, credentials: 'same-origin' });
+			const r = await fetch('/api/v1/upload?name=' + encodeURIComponent(name) + '&note=' + encodeURIComponent($('#edPath').value), { method: 'POST', headers: { 'Content-Type': file.type, 'X-CSRF-Token': me.csrf || '' }, body: file, credentials: 'same-origin' });
 			const j = await r.json().catch(() => ({}));
 			if (!r.ok) throw new Error(j.error || 'Upload failed (' + r.status + ')');
 			const s = ta.selectionStart; ta.setRangeText(j.embed + '\n', s, ta.selectionEnd, 'end'); ta.focus(); ta.dispatchEvent(new Event('input'));
@@ -567,9 +750,9 @@ async function viewEdit(p) {
 		} catch (e) { status.textContent = ''; toast(e.message); }
 	};
 	$('#edFile').addEventListener('change', (e) => { for (const f of e.target.files) upload(f); e.target.value = ''; });
-	ta.addEventListener('paste', (e) => { const f = [...(e.clipboardData?.files || [])].find((x) => x.type.startsWith('image/')); if (f) { e.preventDefault(); upload(f); } });
+	ta.addEventListener('paste', (e) => { const f = [...(e.clipboardData?.files || [])].find((x) => TYPES[x.type]); if (f) { e.preventDefault(); upload(f, { pasted: true }); } });
 	ta.addEventListener('dragover', (e) => { if ([...(e.dataTransfer?.items || [])].some((i) => i.kind === 'file')) e.preventDefault(); });
-	ta.addEventListener('drop', (e) => { const fs = [...(e.dataTransfer?.files || [])].filter((x) => x.type.startsWith('image/')); if (fs.length) { e.preventDefault(); fs.forEach(upload); } });
+	ta.addEventListener('drop', (e) => { const fs = [...(e.dataTransfer?.files || [])].filter((x) => TYPES[x.type]); if (fs.length) { e.preventDefault(); fs.forEach((f) => upload(f)); } });
 	ta.addEventListener('keydown', (e) => {
 		if (ac.el && !ac.el.hidden) {
 			if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); ac.sel = (ac.sel + (e.key === 'ArrowDown' ? 1 : -1) + ac.items.length) % ac.items.length; acDraw(); return; }
@@ -599,6 +782,7 @@ async function viewEdit(p) {
 		}
 	};
 	$('#edSave').addEventListener('click', () => save());
+	editorApi = { save: () => save(), insertTemplate: () => insertTemplate(), attach: () => $('#edFile').click() };
 	main.addEventListener('keydown', (e) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); save(); } });
 	$('#edDel')?.addEventListener('click', async () => {
 		if (!(await confirmDialog('Delete this note?', 'It stays in the history, so it can be brought back.', [{ label: 'Cancel', value: false }, { label: 'Delete', value: true, primary: true }]))) return;
@@ -610,20 +794,39 @@ async function viewEdit(p) {
 		const inp = $('#mvTo', m.box); inp.focus();
 		$('#mvC', m.box).addEventListener('click', () => m.close());
 		$('#mvOk', m.box).addEventListener('click', async () => {
-			try { const r = await api('/api/v1/note/rename', { method: 'POST', body: { from: p, to: inp.value.trim() } }); m.close(); dirty = false; leaveGuard = null; toast('Moved. Links that used the old name may need updating.'); navigate('/edit/' + enc(r.path), { replace: true }); renderSide(); } catch (e) { toast(e.message); }
+			try {
+				const r = await api('/api/v1/note/rename', { method: 'POST', body: { from: p, to: inp.value.trim() } }); m.close(); dirty = false; leaveGuard = null;
+				const nu = (r.notUpdated || []).length + (r.hiddenNotUpdated || 0);
+				toast(`Moved.${r.updated?.length ? ` Links updated in ${r.updated.length} note${r.updated.length === 1 ? '' : 's'}.` : ''}${nu ? ` Not updated: ${(r.notUpdated || []).map((x) => x.title).join(', ') || nu + ' note(s)'} (cannot be edited here).` : ''}`, nu ? 7000 : 3000);
+				navigate('/edit/' + enc(r.path), { replace: true }); renderSide();
+			} catch (e) { toast(e.message); }
 		});
 	});
+	// Templates: pick one, it is filled in ({{title}}, {{date}}, …) and merged in at the cursor.
+	const titleNow = () => ($('#edPath').value.split('/').pop() || '').replace(/\.md$/i, '');
+	const applyTemplate = async (tp) => {
+		const r = await api('/api/v1/template/apply', { method: 'POST', body: { template: tp, content: ta.value, at: ta.selectionStart, title: titleNow(), now: localNow() } });
+		ta.value = r.content; ta.focus(); ta.setSelectionRange(r.at, r.at); ta.dispatchEvent(new Event('input'));
+	};
+	async function insertTemplate() {
+		const t = await api('/api/v1/templates');
+		const m = openModal(`<h2>Insert a template</h2>${t.items.length ? `<ul class="sw-list tpl-list">${t.items.map((x) => `<li><button class="btn" data-tp="${esc(x.path)}">${esc(x.title)}<small>${esc(x.path)}</small></button></li>`).join('')}</ul>` : `<p class="muted">No templates yet. Notes in <code>${esc(t.folder || 'Templates')}/</code> are templates.</p>`}<div class="actions"><button class="btn" id="tpC">Cancel</button></div>`, { cls: 'dialog', label: 'Insert a template' });
+		$('#tpC', m.box).addEventListener('click', () => m.close());
+		m.box.addEventListener('click', async (e) => { const b = e.target.closest('button[data-tp]'); if (!b) return; m.close(); try { await applyTemplate(b.dataset.tp); } catch (err) { toast(err.message); } });
+	}
+	if (!p && restore === null) api('/api/v1/templates').then((t) => { if (t.newNote && !ta.value.replace(/^# .*\n*/, '').trim()) applyTemplate(t.newNote).catch(() => {}); }).catch(() => {});
 	// [[ autocomplete
 	const ac = { el: null, items: [], sel: 0, start: 0, t: 0 };
 	function acHide() { if (ac.el) ac.el.hidden = true; }
 	function acDraw() {
-		ac.el.innerHTML = ac.items.map((it, i) => `<button type="button" role="option" aria-selected="${i === ac.sel}" data-i="${i}">${esc(it.title)}<small>${esc(it.path)}</small></button>`).join('') || '<button type="button" disabled>No match: a new note will be linked</button>';
+		ac.el.innerHTML = ac.items.map((it, i) => `<button type="button" role="option" aria-selected="${i === ac.sel}" data-i="${i}">${esc(it.alias || it.title)}<small>${it.alias ? esc(it.title) + ' · ' : ''}${esc(it.path)}</small></button>`).join('') || '<button type="button" disabled>No match: a new note will be linked</button>';
 	}
 	function acPick(it) {
 		const name = it.path.split('/').pop().replace(/\.md$/i, '');
 		const end = ta.selectionStart;
 		const close = ta.value.slice(end, end + 2) === ']]' ? '' : ']]';
-		ta.setRangeText(name + close, ac.start, end, 'end');
+		// Picking an alias links the file and shows the alias: [[File|Alias]].
+		ta.setRangeText(name + (it.alias && it.alias !== name ? '|' + it.alias : '') + close, ac.start, end, 'end');
 		acHide(); ta.focus(); ta.dispatchEvent(new Event('input'));
 	}
 	function caretXY() {
@@ -719,7 +922,9 @@ async function viewSettings() {
 		<h3 class="sub-h">Invite someone</h3>
 		<div class="row"><select id="invRole" aria-label="Access"><option value="team">Reader</option><option value="editor">Editor</option></select><input type="text" id="invNote" placeholder="Note to self, e.g. their name" aria-label="Note"><button class="btn primary" id="invMake">Make invite link</button></div>
 		<p class="help">The link works once, for 7 days. ${me.mode === 'local' ? 'They pick a user name and password on it.' : 'They sign in with their account and approve this install.'}</p><div id="invOut"></div></section>` : ''}
-	<section><h2>Appearance</h2><p class="help">${me.hubSync ? 'Follows your account on every site.' : 'Saved in this browser.'}</p><div class="row" role="radiogroup" aria-label="Colour scheme">${[['', 'Follow this device'], ['light', 'Light'], ['dark', 'Dark']].map(([v, l]) => `<label class="radio"><input type="radio" name="theme" value="${v}" ${theme === v ? 'checked' : ''}> ${l}</label>`).join('')}</div></section>
+	<section><h2>Appearance</h2><p class="help">${me.hubSync ? 'Follows your account on every site.' : 'Saved in this browser.'}</p><div class="row" role="radiogroup" aria-label="Colour scheme">${[['', 'Follow this device'], ['light', 'Light'], ['dark', 'Dark']].map(([v, l]) => `<label class="radio"><input type="radio" name="theme" value="${v}" ${theme === v ? 'checked' : ''}> ${l}</label>`).join('')}</div>
+		${me.editor ? `<h3 class="sub-h">New notes</h3><div class="row"><label for="newTpl">Start new notes from</label><select id="newTpl"><option value="">An empty note</option></select></div>` : ''}
+		<h3 class="sub-h">Line breaks</h3><div class="row" role="radiogroup" aria-label="Line breaks">${[['strict', 'Markdown (a blank line starts a new paragraph)'], ['soft', 'As typed (every new line shows, like Obsidian by default)']].map(([v, l]) => `<label class="radio"><input type="radio" name="lbr" value="${v}" ${(prefs.prefs.lineBreaks || 'strict') === v ? 'checked' : ''}> ${l}</label>`).join('')}</div></section>
 	${me.personalRoots.length ? `<section><h2>Personal area</h2><p class="help">What other people (the team, once it has access) can see of your Personal area. You always see everything; agent tokens see nothing here unless a token is made for it. Most private choice first.</p>
 		<div class="table-wrap"><table><thead><tr><th>Section</th><th>Others see</th></tr></thead><tbody>${prefs.sections.map((s) => `<tr><td>${esc(s.root)}${s.section ? ' / ' + esc(s.section) : ' (files at the top)'}</td><td><select data-sec="${esc(s.section)}" aria-label="What others see of ${esc(s.section || 'the top level')}">${prefs.modes.map((m) => `<option value="${m}" ${s.mode === m ? 'selected' : ''}>${MODE_LABEL[m]}</option>`).join('')}</select></td></tr>`).join('')}</tbody></table></div>
 		<div class="row"><label for="secDefault">New sections start as</label><select id="secDefault">${prefs.modes.map((m) => `<option value="${m}" ${prefs.prefs.sectionDefault === m ? 'selected' : ''}>${MODE_LABEL[m]}</option>`).join('')}</select></div>
@@ -801,6 +1006,12 @@ async function viewSettings() {
 	});
 	$('#signOut')?.addEventListener('click', async () => { try { const r = await api('/auth/logout', { method: 'POST', body: {} }); location.href = r.to; } catch (e) { toast(e.message); } });
 	$$('input[name=theme]').forEach((r) => r.addEventListener('change', () => { setTheme(r.value); toast('Saved'); }));
+	if ($('#newTpl')) api('/api/v1/templates').then((t) => {
+		const sel = $('#newTpl'); if (!sel) return;
+		sel.insertAdjacentHTML('beforeend', t.items.map((x) => `<option value="${esc(x.path)}"${x.path === t.newNote ? ' selected' : ''}>${esc(x.path)}</option>`).join(''));
+		sel.addEventListener('change', async () => { try { await api('/api/v1/prefs', { method: 'PUT', body: { newNoteTemplate: sel.value } }); toast('Saved'); } catch (e) { toast(e.message); } });
+	}).catch(() => {});
+	$$('input[name=lbr]').forEach((r) => r.addEventListener('change', async () => { try { await api('/api/v1/prefs', { method: 'PUT', body: { lineBreaks: r.value } }); toast('Saved'); } catch (e) { toast(e.message); } }));
 	$('#savePrefs')?.addEventListener('click', async () => {
 		const sections = {}; $$('select[data-sec]').forEach((s) => { sections[s.dataset.sec] = s.value; });
 		try { await api('/api/v1/prefs', { method: 'PUT', body: { sections, sectionDefault: $('#secDefault').value, personalLinks: $('input[name=plinks]:checked').value } }); toast('Personal settings saved'); renderSide(); } catch (e) { toast(e.message); }
@@ -822,7 +1033,7 @@ async function viewSettings() {
 // ---- Quick switcher (Ctrl/Cmd K) ----
 function openSwitcher() {
 	if ($('.modal .sw-input')) return;
-	const m = openModal(`<div class="sw-input">${icon('search')}<input type="search" id="swq" placeholder="Jump to a note, or search everything" aria-label="Find a note" autocomplete="off" role="combobox" aria-expanded="true" aria-controls="swl" enterkeyhint="go"><button class="icon-btn" id="swx" aria-label="Close">${icon('close')}</button></div><ul class="sw-list" id="swl" role="listbox"></ul><div class="sw-foot"><span><kbd>&uarr;</kbd> <kbd>&darr;</kbd> choose</span><span><kbd>Enter</kbd> open</span><span><kbd>Ctrl</kbd> <kbd>Enter</kbd> search everywhere</span><span><kbd>Esc</kbd> close</span></div>`, { label: 'Find a note' });
+	const m = openModal(`<div class="sw-input">${icon('search')}<input type="search" id="swq" placeholder="Jump to a note, or search everything" aria-label="Find a note" autocomplete="off" role="combobox" aria-expanded="true" aria-controls="swl" enterkeyhint="go"><button class="icon-btn" id="swx" aria-label="Close">${icon('close')}</button></div><ul class="sw-list" id="swl" role="listbox"></ul><div class="sw-foot"><span><kbd>&uarr;</kbd> <kbd>&darr;</kbd> choose</span><span><kbd>Enter</kbd> open</span><span><kbd>Ctrl</kbd> <kbd>Enter</kbd> search everywhere</span><span><kbd>Shift</kbd> <kbd>Enter</kbd> create</span><span><kbd>&gt;</kbd> commands</span><span><kbd>Esc</kbd> close</span></div>`, { label: 'Find a note' });
 	const q = $('#swq', m.box), list = $('#swl', m.box);
 	let items = [], sel = 0, t = 0, seq = 0;
 	const draw = () => {
@@ -832,14 +1043,20 @@ function openSwitcher() {
 		list.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' });
 	};
 	const load = () => { clearTimeout(t); t = setTimeout(async () => { const my = ++seq; const r = await api('/api/v1/switch?q=' + encodeURIComponent(q.value)); if (my !== seq) return; items = r.items; sel = 0; draw(); }, 90); };
-	q.addEventListener('input', load);
+	q.addEventListener('input', () => { if (q.value.startsWith('>')) { m.close(); openPalette(q.value.slice(1)); return; } load(); });
 	q.addEventListener('keydown', (e) => {
 		const max = items.length + (q.value.trim() ? 1 : 0);
 		if (e.key === 'ArrowDown') { e.preventDefault(); sel = (sel + 1) % Math.max(1, max); draw(); }
 		if (e.key === 'ArrowUp') { e.preventDefault(); sel = (sel - 1 + max) % Math.max(1, max); draw(); }
 		if (e.key === 'Enter') {
 			e.preventDefault();
-			const to = (e.ctrlKey || e.metaKey) || sel >= items.length ? (q.value.trim() ? '/search?q=' + encodeURIComponent(q.value.trim()) : null) : noteUrl(items[sel].path);
+			const val = q.value.trim();
+			if (e.shiftKey && val) {
+				// Shift+Enter: open the note with exactly this name, or start it.
+				const hit = items.find((x) => x.title.toLowerCase() === val.toLowerCase() || x.path.split('/').pop().replace(/\.md$/i, '').toLowerCase() === val.toLowerCase());
+				m.close(); navigate(hit ? noteUrl(hit.path) : '/new?title=' + encodeURIComponent(val)); return;
+			}
+			const to = (e.ctrlKey || e.metaKey) || sel >= items.length ? (val ? '/search?q=' + encodeURIComponent(val) : null) : noteUrl(items[sel].path);
 			if (to) { m.close(); navigate(to); }
 		}
 	});
@@ -847,12 +1064,74 @@ function openSwitcher() {
 	$('#swx', m.box).addEventListener('click', () => m.close());
 	q.focus(); load();
 }
+// ---- Commands: one list shared by the palette (Ctrl P), the hotkey sheet (?) and the editor's slash menu ----
+const onNote = () => location.pathname.startsWith('/n/') && !!$('#noteBody');
+const COMMANDS = [
+	{ id: 'switch', name: 'Find or open a note', keys: 'Ctrl K', run: () => openSwitcher() },
+	{ id: 'new', name: 'New note', when: () => me?.editor, run: () => navigate('/new') },
+	{ id: 'today', name: "Open today's note", keys: '', run: () => navigate('/today') },
+	{ id: 'random', name: 'Open a random note', run: () => navigate('/random') },
+	{ id: 'search', name: 'Search everywhere', run: () => navigate('/search') },
+	{ id: 'edit', name: 'Edit this note', keys: 'E', when: () => onNote() && !!$('a[href^="/edit/"]', main), run: () => navigate($('a[href^="/edit/"]', main).getAttribute('href')) },
+	{ id: 'history', name: 'History of this note', when: () => onNote() && !!$('a[href^="/history/"]', main), run: () => navigate($('a[href^="/history/"]', main).getAttribute('href')) },
+	{ id: 'copy', name: 'Copy the link to this note', when: onNote, run: async () => { try { await navigator.clipboard.writeText(location.origin + location.pathname); toast('Link copied'); } catch { toast(location.href); } } },
+	{ id: 'outline', name: 'Go to a heading in this note', when: () => onNote() && $$('#noteBody h1, #noteBody h2, #noteBody h3').length > 0, run: () => openPalette('', headingCommands()) },
+	{ id: 'local-graph', name: 'Show links around this note', when: onNote, run: () => $('#miniGraph')?.scrollIntoView({ behavior: 'smooth', block: 'center' }) },
+	{ id: 'save', name: 'Save', keys: 'Ctrl S', when: () => !!editorApi, run: () => editorApi.save() },
+	{ id: 'template', name: 'Insert template', when: () => !!editorApi, run: () => editorApi.insertTemplate() },
+	{ id: 'attach', name: 'Attach a file', when: () => !!editorApi, run: () => editorApi.attach() },
+	{ id: 'graph', name: 'Open the link graph', run: () => navigate('/graph') },
+	{ id: 'tags', name: 'Browse tags', run: () => navigate('/tags') },
+	{ id: 'recent', name: 'Recently changed notes', run: () => navigate('/recent') },
+	{ id: 'theme', name: 'Switch light or dark', run: () => $('#themeBtn').click() },
+	{ id: 'settings', name: 'Settings', run: () => navigate('/settings') },
+	{ id: 'hotkeys', name: 'Keyboard shortcuts', keys: '?', run: () => showHotkeys() },
+];
+function headingCommands() {
+	return $$('#noteBody h1[id], #noteBody h2[id], #noteBody h3[id], #noteBody h4[id]').map((h) => ({ id: 'h:' + h.id, name: h.textContent, keys: h.tagName, run: () => { history.replaceState({}, '', '#' + h.id); h.scrollIntoView(); } }));
+}
+function openPalette(initial = '', list = null) {
+	if ($('.modal .pal-input')) return;
+	const recent = store.get('cmdRecent', []);
+	const all = () => (list || COMMANDS.filter((c) => !c.when || c.when())).slice().sort((a, b) => { const ra = recent.indexOf(a.id), rb = recent.indexOf(b.id); return (ra < 0 ? 99 : ra) - (rb < 0 ? 99 : rb); });
+	const m = openModal(`<div class="sw-input pal-input">${icon('search')}<input type="search" id="palq" placeholder="${list ? 'Go to a heading' : 'Type a command'}" aria-label="Command" autocomplete="off" role="combobox" aria-expanded="true" aria-controls="pall" enterkeyhint="go"><button class="icon-btn" id="palx" aria-label="Close">${icon('close')}</button></div><ul class="sw-list pal-list" id="pall" role="listbox"></ul><div class="sw-foot"><span><kbd>&uarr;</kbd> <kbd>&darr;</kbd> choose</span><span><kbd>Enter</kbd> run</span><span><kbd>Esc</kbd> close</span></div>`, { cls: 'palette', label: 'Commands' });
+	const q = $('#palq', m.box), ul = $('#pall', m.box);
+	let items = [], sel = 0;
+	const draw = () => {
+		const words = q.value.toLowerCase().split(/\s+/).filter(Boolean);
+		items = all().filter((c) => words.every((w) => c.name.toLowerCase().includes(w) || c.id.includes(w)));
+		sel = Math.min(sel, Math.max(0, items.length - 1));
+		ul.innerHTML = items.map((c, i) => `<li><button type="button" role="option" aria-selected="${i === sel}" data-i="${i}"><span>${esc(c.name)}</span>${c.keys ? `<kbd>${esc(c.keys)}</kbd>` : ''}</button></li>`).join('') || '<li class="muted pad">No matching command.</li>';
+		ul.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' });
+	};
+	const runIt = (c) => { if (!c) return; m.close(); if (!list) store.set('cmdRecent', [c.id, ...recent.filter((x) => x !== c.id)].slice(0, 8)); c.run(); };
+	q.value = initial; draw();
+	q.addEventListener('input', () => { sel = 0; draw(); });
+	q.addEventListener('keydown', (e) => {
+		if (e.key === 'ArrowDown') { e.preventDefault(); sel = (sel + 1) % Math.max(1, items.length); draw(); }
+		if (e.key === 'ArrowUp') { e.preventDefault(); sel = (sel - 1 + items.length) % Math.max(1, items.length); draw(); }
+		if (e.key === 'Enter') { e.preventDefault(); runIt(items[sel]); }
+	});
+	ul.addEventListener('click', (e) => { const b = e.target.closest('button[data-i]'); if (b) runIt(items[Number(b.dataset.i)]); });
+	$('#palx', m.box).addEventListener('click', () => m.close());
+	q.focus();
+}
+function showHotkeys() {
+	const rows = [[['Ctrl K', 'Ctrl O', '/'], 'Find or open a note'], [['Ctrl P'], 'Commands'], [['?'], 'This list'], [['E'], 'Edit the note you are reading'],
+		[['Shift Enter'], 'In Find: create the note you typed'], [['Ctrl Enter'], 'In Find: search everywhere'], [['>'], 'In Find: switch to commands'],
+		[['Ctrl S'], 'Editor: save'], [['Ctrl B', 'Ctrl I'], 'Editor: bold, italic'], [['/'], 'Editor, at the start of a line: insert menu'], [['[['], 'Editor: link to a note'], [['Esc'], 'Close a dialog or menu']];
+	const m = openModal(`<h2>Keyboard shortcuts</h2><table class="keys"><tbody>${rows.map(([k, d]) => `<tr><td>${k.map((x) => `<kbd>${esc(x)}</kbd>`).join(' ')}</td><td>${esc(d)}</td></tr>`).join('')}</tbody></table><div class="actions mt"><button class="btn primary" id="hkC">Close</button></div>`, { cls: 'dialog hotkeys', label: 'Keyboard shortcuts' });
+	$('#hkC', m.box).addEventListener('click', () => m.close()); $('#hkC', m.box).focus();
+}
+$('#cmdBtn')?.addEventListener('click', () => openPalette());
 $('#switchBtn').addEventListener('click', openSwitcher);
 document.addEventListener('keydown', (e) => {
 	const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName) || document.activeElement?.isContentEditable;
-	if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); openSwitcher(); return; }
+	if ((e.ctrlKey || e.metaKey) && !e.shiftKey && (e.key.toLowerCase() === 'k' || e.key.toLowerCase() === 'o')) { e.preventDefault(); if (!$('.modal-back')) openSwitcher(); return; }
+	if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'p') { e.preventDefault(); if (!$('.modal-back')) openPalette(); return; }
 	if (typing || e.ctrlKey || e.metaKey || e.altKey || $('.modal-back')) return;
 	if (e.key === '/') { e.preventDefault(); openSwitcher(); }
+	if (e.key === '?') { e.preventDefault(); showHotkeys(); }
 	if (e.key === 'e' && location.pathname.startsWith('/n/')) { const a = $('a[href^="/edit/"]', main); if (a) { e.preventDefault(); navigate(a.getAttribute('href')); } }
 });
 

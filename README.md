@@ -1,4 +1,4 @@
-# dnaie_md
+<h1><picture><source media="(prefers-color-scheme: dark)" srcset="docs/logo/dnaie_md-lockup-dark.svg"><img src="docs/logo/dnaie_md-lockup-light.svg" alt="dnaie_md" width="320" height="51"></picture></h1>
 
 A markdown knowledge base for people and AI. Point it at any folder of markdown files (an existing Obsidian
 vault works as it is) and open it in your browser. Code by [JustSimplyDnaie](https://dnaie.com).

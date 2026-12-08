@@ -4,5 +4,10 @@ This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 https://github.com/JustSimplyDnaie/dnaie_md
 
 It includes third-party software, each under its own licence:
-  markdown-it (MIT), highlight.js (BSD-3-Clause), yaml (ISC) and their dependencies (see node_modules),
+  markdown-it (MIT), markdown-it-footnote (MIT), Temml (MIT; its stylesheet and font are in
+  public/vendor/temml@0.14.0 with their LICENSE), highlight.js (BSD-3-Clause), yaml (ISC) and their dependencies (see node_modules),
   the Recursive font (SIL Open Font License 1.1, see public/fonts/LICENSE.txt).
+
+The dnaie and dnaie_md names and the dnaie_md logo (src/lib/brand.mjs, src/public/md-favicon.svg,
+md-favicon-32.png, md-app-icon.svg, md-192.png, md-512.png, md-apple-180.png, and docs/logo in the public repository) are brand assets of JustSimplyDnaie. As section 6 of the
+licence says, it gives no permission to use them; replace them if you publish a modified version.

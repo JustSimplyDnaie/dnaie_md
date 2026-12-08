@@ -2,6 +2,8 @@
 // dnaie_md server. Listens on config listen (127.0.0.1 by default); put your own HTTPS proxy or tunnel in
 // front of it for a public address. Code by JustSimplyDnaie (https://dnaie.com).
 import http from 'node:http';
+import vm from 'node:vm';
+import YAML from 'yaml';
 import fs from 'node:fs';
 import path from 'node:path';
 import { config, VERSION, VAULT, DATA, APP_DIR, INSTALL, ensureDirs, ownZones, setupNeeded, configFile, secret, writeConfig, authMode, WORKSPACE, SOCKET } from './lib/config.mjs';
@@ -10,7 +12,7 @@ import * as idx from './lib/indexer.mjs';
 import * as gitv from './lib/git.mjs';
 import * as A from './lib/access.mjs';
 import * as auth from './lib/auth.mjs';
-import { renderMarkdown, renderPlain, splitFrontMatter } from './lib/markdown.mjs';
+import { renderMarkdown, renderPlain, splitFrontMatter, renderBody, anchorFor, extractSection, wordCount, taskLines, stripComments, codeMask, fmAliases, WIKI_RE } from './lib/markdown.mjs';
 import { redact, isMarkdown } from './lib/rules.mjs';
 import { send, json, redirect, readJson, readBody, readRaw, cleanPath, vaultFile, esc, clientIp, rateLimit, httpError, sha256, cookies, slugify, cookie, isLoopback, rand } from './lib/util.mjs';
 import * as quota from './lib/quota.mjs';
@@ -19,6 +21,9 @@ import { zipWriter } from './lib/zip.mjs';
 import { isTextDoc } from './lib/rules.mjs';
 import * as setup from './lib/setup.mjs';
 import * as upd from './lib/update.mjs';
+import { lockup, mark } from './lib/brand.mjs';
+import * as Q from './lib/query.mjs';
+import * as D from './lib/dates.mjs';
 
 ensureDirs();
 open();
@@ -27,13 +32,14 @@ const PUBLIC_DIR = path.join(APP_DIR, 'public');
 const SHELL = fs.readFileSync(path.join(PUBLIC_DIR, 'shell.html'), 'utf8');
 // Asset URLs carry a hash of the files, so a redeploy of the same version never serves stale cached code;
 // the "updated" pop-up compares the same string.
-const BUILD = sha256(['shell.html', 'app.js', 'app.css', 'icons.svg'].map((f) => fs.readFileSync(path.join(PUBLIC_DIR, f), 'utf8')).join('\0')).slice(0, 10);
+const BUILD = sha256(['shell.html', 'app.js', 'app.css', 'icons.svg', 'md-favicon.svg', 'manifest.webmanifest'].map((f) => fs.readFileSync(path.join(PUBLIC_DIR, f), 'utf8')).join('\0')).slice(0, 10);
 const UI_VERSION = `${VERSION}+${BUILD}`;
 
 const csp = () => {
 	const c = config();
 	const hub = authMode() === 'oidc' && c.oidc.issuer ? ' ' + new URL(c.oidc.issuer).origin : '';
-	return ["default-src 'none'", "script-src 'self'", "style-src 'self'", "img-src 'self' data:", "font-src 'self'", "connect-src 'self'",
+	// media-src 'self': audio and video attachments (![[a.m4a]]); PDFs open as their own page, so no frame-src.
+	return ["default-src 'none'", "script-src 'self'", "style-src 'self'", "img-src 'self' data:", "media-src 'self'", "font-src 'self'", "connect-src 'self'",
 		"manifest-src 'self'", `form-action 'self'${hub}`, "frame-ancestors 'none'", "base-uri 'none'"].join('; ');
 };
 function baseHeaders(res, { indexable = false } = {}) {
@@ -76,6 +82,50 @@ function entryOut(e, L) {
 	return o;
 }
 
+/** Single newlines as line breaks? Per person (Settings), else the vault's .obsidian/app.json, else strict. */
+function softBreaksFor(v) {
+	const pref = v.uid ? A.getPrefs(v.uid).lineBreaks : '';
+	if (pref) return pref === 'soft';
+	try { return JSON.parse(fs.readFileSync(path.join(VAULT, '.obsidian', 'app.json'), 'utf8')).strictLineBreaks === false; } catch { return false; }
+}
+const encPath = (p) => p.split('/').map(encodeURIComponent).join('/');
+
+// ![[Note]], ![[Note#Heading]], ![[Note#^block]]: rendered here, at most 3 deep, with a loop guard. Every embedded
+// note goes through A.level: title-only notes show their title, hidden ones a stub (or nothing), never their text.
+function embedNote(v, target, heading, envIn) {
+	const p = idx.resolveWiki(target, envIn.fromPath);
+	if (!p) return null;
+	const e = idx.get(p);
+	if (!e || (e.kind !== 'note' && e.kind !== 'text')) return null;
+	const L = A.level(e, v);
+	const part = String(heading || '').split('#').map((x) => x.trim()).filter(Boolean);
+	if (L < A.TITLE) return A.zoneOf(p) && A.personalLinkMode(p) === 'stub' ? '<div class="embed embed-stub" role="note">A private note is embedded here.</div>' : '';
+	const head = `<a class="embed-head" href="/n/${esc(encPath(p))}${part.length && anchorFor(heading) ? '#' + esc(anchorFor(heading)) : ''}" data-path="${esc(p)}">${esc(e.title)}${part.length ? ' › ' + esc(part.join(' › ')) : ''}</a>`;
+	if (L === A.TITLE) return `<div class="embed embed-stub">${head}<p class="muted">Only the title is shared.</p></div>`;
+	const stack = envIn.embedStack || [envIn.fromPath];
+	if (stack.includes(p) || stack.length > 3) return `<div class="embed embed-loop" role="note">${head}<p class="muted">${stack.includes(p) ? 'Not shown again: this would embed itself in a loop.' : 'Embeds go at most three deep.'}</p></div>`;
+	let text; try { text = readVault(p); } catch { return null; }
+	if (e.kind === 'text') return `<div class="embed" data-path="${esc(p)}">${head}<div class="embed-body">${renderPlain(text)}</div></div>`;
+	const body = splitFrontMatter(text).body;
+	const sec = part.length ? extractSection(body, heading) : body;
+	if (sec === null) return `<div class="embed embed-missing">${head}<p class="muted">That part of the note was not found.</p></div>`;
+	const r = renderBody(sec, { ...linkEnv(v, p), softBreaks: envIn.softBreaks, embedStack: [...stack, p], docId: sha256(p + stack.length).slice(0, 6) });
+	return `<div class="embed" data-path="${esc(p)}">${head}<div class="embed-body prose-embed">${r.html}</div></div>`;
+}
+
+// ![[a.m4a]] / ![[v.mp4]] -> player; ![[doc.pdf#page=2]] -> an "Open PDF" card (no frames: the CSP has no frame-src).
+const AUDIO = /\.(mp3|m4a|ogg|oga|wav|flac)$/i, VIDEO = /\.(webm|mp4|m4v|mov|ogv)$/i;
+function mediaEmbed(v, target, heading, fromPath) {
+	const p = idx.resolveMedia(target, fromPath);
+	if (!p) return null;
+	if (A.level({ path: p, kind: 'file', is_dir: false, fm: {} }, v) < A.READ) return '<span class="img-ph">Attachment: private</span>';
+	const src = '/file/' + esc(encPath(p)), name = esc(p.split('/').pop());
+	if (AUDIO.test(p)) return `<audio class="vault-media" controls preload="metadata" src="${src}" aria-label="${name}"></audio>`;
+	if (VIDEO.test(p)) return `<video class="vault-media" controls preload="metadata" playsinline src="${src}" aria-label="${name}"></video>`;
+	const page = /(?:^|&)page=(\d{1,5})/.exec(String(heading || ''))?.[1];
+	return `<a class="pdf-card" href="${src}${page ? '#page=' + page : ''}" target="_blank" rel="noopener"><span class="pdf-ic" aria-hidden="true">PDF</span><span><b>${name}</b><small>${page ? 'Page ' + page + ' · ' : ''}Open PDF</small></span></a>`;
+}
+
 function linkEnv(v, fromPath) {
 	const view = (p) => {
 		const L = levelOf(p, v);
@@ -92,7 +142,127 @@ function linkEnv(v, fromPath) {
 			if (!p) return null;
 			return A.level({ path: p, kind: 'file', is_dir: false, fm: {} }, v) >= A.READ ? { src: '/file/' + p.split('/').map(encodeURIComponent).join('/') } : { hidden: true };
 		},
+		embed: (t, heading, env) => embedNote(v, t, heading, env),
+		media: (t, heading) => mediaEmbed(v, t, heading, fromPath),
+		softBreaks: softBreaksFor(v),
 	};
+}
+
+// ---- Rename: rewrite links to the moved note ----
+const mdExt = (p) => p.replace(/\.(md|markdown|mdx)$/i, '');
+/** The [[link]] text for path p from now on: the bare name when it is unique in the vault, else the path. */
+function wikiNameFor(p, from) {
+	const base = mdExt(p.split('/').pop()).toLowerCase();
+	let n = 0; for (const e of idx.all().values()) if ((e.kind === 'note' || e.kind === 'text') && e.path !== from && mdExt(e.path.split('/').pop()).toLowerCase() === base) n++;
+	return n ? mdExt(p) : mdExt(p.split('/').pop());
+}
+const relHref = (fromFile, toFile) => { let r = path.posix.relative(path.posix.dirname(fromFile), toFile); return r.split('/').map((x) => encodeURIComponent(x)).join('/'); };
+function rewriteLinks(text, src, srcNew, from, to, newName) {
+	const lines = text.split('\n'); const code = codeMask(lines); let n = 0;
+	const out = lines.map((line, i) => {
+		if (code[i]) return line;
+		let l = line.replace(/(!?)\[\[([^\[\]\n|#]*)((?:#[^\[\]\n|]*)?)((?:\|[^\[\]\n]*)?)\]\]/g, (all, bang, target, hash, alias) => {
+			if (!target.trim() || idx.resolveWiki(target.trim(), src) !== from) return all;
+			n++; return `${bang}[[${newName}${hash}${alias}]]`;
+		});
+		l = l.replace(/(?<!!)(\[[^\]\n]*\]\()(<?)([^)\s>]+)(>?)((?:\s+"[^"]*")?\))/g, (all, pre, lt, href, gt, post) => {
+			if (/^[a-z][a-z0-9+.-]*:/i.test(href) || href.startsWith('#') || href.startsWith('/')) return all;
+			const [h, frag] = href.split('#');
+			if (idx.resolveRel(h, src) === from) { n++; return pre + lt + relHref(srcNew, to) + (frag !== undefined ? '#' + frag : '') + gt + post; }
+			// The moved note's own relative links: keep them pointing at the same files from the new folder.
+			if (src === from) { const tgt = idx.resolveRel(h, src); if (tgt) { n++; return pre + lt + relHref(srcNew, tgt) + (frag !== undefined ? '#' + frag : '') + gt + post; } }
+			return all;
+		});
+		return l;
+	});
+	return { text: out.join('\n'), n };
+}
+function planLinkRewrites(from, to, v) {
+	const newName = wikiNameFor(to, from);
+	const writes = [], updated = [], notUpdated = []; let hidden = 0;
+	const srcs = new Set(idx.backlinkRows(from)); srcs.add(from);
+	for (const src of srcs) {
+		const e = idx.get(src); if (!e || e.kind !== 'note') continue;
+		const L = A.level(e, v);
+		let text; try { text = readVault(src); } catch { continue; }
+		const r = rewriteLinks(text, src, src === from ? to : src, from, to, newName);
+		if (!r.n) continue;
+		if (L < A.WRITE) { if (L >= A.TITLE) notUpdated.push({ path: src, title: e.title, reason: A.isReadOnlyArea(src) ? 'read-only copy' : 'you cannot edit it' }); else hidden++; continue; }
+		writes.push({ path: src, text: r.text });
+		if (src !== from) updated.push(src);
+	}
+	return { writes, updated, notUpdated, hidden };
+}
+
+// ---- Daily notes and templates (Obsidian's .obsidian/daily-notes.json and templates.json are honoured) ----
+function obsJson(name) { try { const j = JSON.parse(fs.readFileSync(path.join(VAULT, '.obsidian', name), 'utf8')); return j && typeof j === 'object' ? j : {}; } catch { return {}; } }
+function dailyConf() {
+	const c = obsJson('daily-notes.json');
+	return { folder: cleanPath(String(c.folder ?? 'Daily').replace(/^\/+|\/+$/g, '')) ?? 'Daily', format: String(c.format || 'YYYY-MM-DD').slice(0, 60), template: String(c.template || '') };
+}
+function templatesConf() {
+	const c = obsJson('templates.json');
+	return { folder: cleanPath(String(c.folder ?? 'Templates').replace(/^\/+|\/+$/g, '')) ?? 'Templates', dateFormat: String(c.dateFormat || 'YYYY-MM-DD'), timeFormat: String(c.timeFormat || 'HH:mm') };
+}
+function dailyPath(t) { const c = dailyConf(); const rel = cleanPath((c.folder ? c.folder + '/' : '') + D.format(t, c.format) + '.md'); return rel && !rel.split('/').some((x) => x.startsWith('.')) ? rel : null; }
+function dailyDateOf(p) {
+	const c = dailyConf();
+	if (c.folder && !p.startsWith(c.folder + '/')) return null;
+	return D.parse(mdExt(c.folder ? p.slice(c.folder.length + 1) : p), c.format);
+}
+/** A template's text, if the viewer may read it ("Templates/Daily" or "Templates/Daily.md"). */
+function templateText(name, v) {
+	let p = cleanPath(String(name || '').replace(/^\/+/, ''));
+	if (!p) return null;
+	if (!/\.md$/i.test(p)) p += '.md';
+	const e = idx.get(p);
+	if (!e || e.kind !== 'note' || A.level(e, v) < A.READ) return null;
+	try { return readVault(p); } catch { return null; }
+}
+/** Merge a filled template into note text: front-matter keys the note lacks are added (order and comments kept),
+ *  the body goes in at offset at. Returns { content, at }. */
+function mergeTemplate(content, tpl, at) {
+	const t = splitFrontMatter(tpl), n = splitFrontMatter(content);
+	let head = '', body = n.body, pos = Math.max(0, Math.min(Number(at) || 0, content.length));
+	if (t.fmRaw) {
+		const doc = YAML.parseDocument(n.fmRaw || '');
+		const add = YAML.parse(t.fmRaw) || {};
+		for (const [k, val] of Object.entries(add)) {
+			if (!doc.has(k)) doc.set(k, val);
+			else if (Array.isArray(val) && YAML.isSeq(doc.get(k))) { const seq = doc.get(k); for (const x of val) if (!seq.items.some((it) => String(it.value ?? it) === String(x))) seq.add(x); }
+		}
+		head = '---\n' + String(doc).replace(/\n$/, '') + '\n---\n';
+	} else if (n.fmRaw) head = content.slice(0, content.length - n.body.length);
+	const oldHead = content.length - n.body.length;
+	const rel = Math.max(0, pos - oldHead);
+	const ins = t.body.replace(/^\n+/, '');
+	const newBody = body.slice(0, rel) + ins + body.slice(rel);
+	return { content: head + newBody, at: head.length + rel + ins.length };
+}
+function nowFrom(b) {
+	const m = /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2}))?/.exec(String(b.now || ''));
+	if (m) return { y: +m[1], m: +m[2], d: +m[3], hh: +(m[4] || 0), mm: +(m[5] || 0), ss: 0 };
+	const d = new Date(); return { y: d.getFullYear(), m: d.getMonth() + 1, d: d.getDate(), hh: d.getHours(), mm: d.getMinutes(), ss: 0 };
+}
+
+// The line around each link from src to target (for backlinks with context). Comments are left out and
+// secret-looking text is redacted; callers only ask for sources the viewer can read.
+function linkContext(src, target) {
+	let text; try { text = readVault(src); } catch { return ''; }
+	const lines = stripComments(splitFrontMatter(text).body).split('\n'); const code = codeMask(lines);
+	for (let i = 0; i < lines.length; i++) {
+		if (code[i] || !lines[i].includes(']')) continue;
+		let hit = null;
+		for (const m of lines[i].matchAll(WIKI_RE)) if (m[1].trim() && idx.resolveWiki(m[1].trim(), src) === target) { hit = m; break; }
+		if (!hit) for (const m of lines[i].matchAll(/(?<!!)\[[^\]\n]*\]\(<?([^)\s>]+)>?(?:\s+"[^"]*")?\)/g)) if (idx.resolveRel(m[1], src) === target) { hit = m; break; }
+		if (!hit) continue;
+		const line = redact(lines[i].replace(/^\s*(?:[-*+>]|\d+[.)])\s+(?:\[.\]\s+)?/u, '').trim()).text;
+		const at = line.indexOf(hit[0]);
+		if (at < 0) return esc(line.slice(0, 220));
+		const before = line.slice(0, at), after = line.slice(at + hit[0].length);
+		return (before.length > 90 ? '…' + esc(before.slice(-90)) : esc(before)) + '<mark>' + esc(hit[0]) + '</mark>' + (after.length > 110 ? esc(after.slice(0, 110)) + '…' : esc(after));
+	}
+	return '';
 }
 
 function backlinksFor(p, v) {
@@ -100,7 +270,7 @@ function backlinksFor(p, v) {
 	for (const src of idx.backlinkRows(p)) {
 		const e = idx.get(src);
 		const L = A.level(e, v);
-		if (L >= A.TITLE) out.push({ path: src, title: e.title, titleOnly: L === A.TITLE || undefined });
+		if (L >= A.TITLE) out.push({ path: src, title: e.title, titleOnly: L === A.TITLE || undefined, context: L >= A.READ && out.length < 60 ? linkContext(src, p) || undefined : undefined });
 		else if (A.zoneOf(src) && A.personalLinkMode(src) === 'stub') privateCount++;
 	}
 	out.sort((a, b) => a.title.localeCompare(b.title));
@@ -121,7 +291,44 @@ function ftsQuery(q) {
 	return parts.join(' AND ');
 }
 
-function search(q, v, { limit = 20, offset = 0, prefix = '' } = {}) {
+const SORTS = {
+	modified: (a, b) => b.e.mtime - a.e.mtime, 'modified-old': (a, b) => a.e.mtime - b.e.mtime,
+	name: (a, b) => a.e.title.localeCompare(b.e.title, 'en', { numeric: true }), 'name-desc': (a, b) => b.e.title.localeCompare(a.e.title, 'en', { numeric: true }),
+};
+// Search with operators (Obsidian syntax, lib/query.mjs). Only notes the viewer can read are searched by content;
+// title-only entries match on their name and path alone. Matching runs in a vm with a time limit, so a runaway
+// /regex/ stops with an error instead of blocking the workspace.
+function advancedSearch(q, v, { limit, offset, prefix, sort }) {
+	let tree;
+	try { tree = Q.parse(q); Q.regexes(tree); } catch (e) { return { q, total: 0, results: [], error: String(e.message || 'Could not read that search').slice(0, 200) }; }
+	const cands = visible(v).filter(({ e, L }) => L >= A.TITLE && !e.is_dir && (!prefix || e.path === prefix || e.path.startsWith(prefix + '/')));
+	const need = new Set(cands.filter(({ e, L }) => L >= A.READ && (e.kind === 'note' || e.kind === 'text')).map(({ e }) => e.path));
+	const bodies = new Map();
+	if (need.size) for (const r of open().prepare('SELECT path, body FROM fts').iterate()) if (need.has(r.path)) bodies.set(r.path, r.body);
+	const docs = cands.map((c) => ({ c, d: Q.doc({ name: c.e.path.split('/').pop().replace(/\.(md|markdown|mdx)$/i, ''), path: c.e.path, body: need.has(c.e.path) ? stripComments(bodies.get(c.e.path) || '') : '', tags: c.L >= A.READ ? c.e.tags || [] : [], fm: c.L >= A.READ ? c.e.fm || {} : {} }) }));
+	let hits;
+	try { hits = vm.runInNewContext('run()', { run: () => docs.filter(({ d }) => Q.matches(tree, d)) }, { timeout: 1500 }); }
+	catch (e) { return { q, total: 0, results: [], error: /timed out/i.test(e.message) ? 'That search took too long (check the /pattern/)' : 'Could not read that search' }; }
+	const words = Q.highlightWords(tree).filter((w) => w.length > 1).slice(0, 8);
+	const lw = words.map((w) => w.toLowerCase());
+	for (const h of hits) {
+		const b = h.d.body.toLowerCase(), n = h.d.name.toLowerCase();
+		h.score = lw.reduce((s2, w) => s2 + (n.includes(w) ? 5 : 0) + Math.min(10, b.split(w).length - 1), 0);
+	}
+	hits.sort(SORTS[sort] ? (a, b) => SORTS[sort](a.c, b.c) : (a, b) => b.score - a.score || b.c.e.mtime - a.c.e.mtime);
+	const snip = (d) => {
+		if (!d.body) return '';
+		const line = d.lines.find((l) => lw.some((w) => l.toLowerCase().includes(w))) || '';
+		if (!line) return '';
+		let out = esc(redact(line.trim()).text.slice(0, 240));
+		for (const w of words) out = out.replace(new RegExp(esc(w).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'), (m) => '\x01' + m + '\x02');
+		return out.replace(/\x01/g, '<mark>').replace(/\x02/g, '</mark>');
+	};
+	return { q, total: hits.length, advanced: true, results: hits.slice(offset, offset + limit).map(({ c, d }) => { const o = entryOut(c.e, c.L); const sn = c.L >= A.READ ? snip(d) : ''; if (sn) o.snippet = sn; return o; }) };
+}
+
+function search(q, v, { limit = 20, offset = 0, prefix = '', sort = '' } = {}) {
+	if (Q.isAdvanced(q)) return advancedSearch(q, v, { limit, offset, prefix, sort });
 	const fq = ftsQuery(q);
 	if (!fq) return { q, total: 0, results: [] };
 	let rows;
@@ -138,6 +345,7 @@ function search(q, v, { limit = 20, offset = 0, prefix = '' } = {}) {
 		if (L >= A.READ && r.snip && e.kind !== 'locked' && e.kind !== 'file') o.snippet = esc(r.snip).replace(/\x01/g, '<mark>').replace(/\x02/g, '</mark>');
 		res.push(o);
 	}
+	if (SORTS[sort]) res.sort((a, b) => SORTS[sort]({ e: { ...a, title: a.title } }, { e: { ...b, title: b.title } }));
 	return { q, total: res.length, results: res.slice(offset, offset + limit) };
 }
 
@@ -149,19 +357,24 @@ function switcher(q, v, limit = 30) {
 	}
 	const words = s.split(/\s+/);
 	const scored = [];
+	const match = (t, p) => {
+		let score = 0;
+		for (const w of words) { if (t.startsWith(w)) score += 10; else if (t.includes(w)) score += 6; else if (p.includes(w)) score += 2; else return -1; }
+		return score;
+	};
 	for (const { e, L } of items) {
 		const t = e.title.toLowerCase(), p = e.path.toLowerCase();
-		let score = 0, ok = true;
-		for (const w of words) {
-			if (t.startsWith(w)) score += 10; else if (t.includes(w)) score += 6; else if (p.includes(w)) score += 2; else { ok = false; break; }
-		}
-		if (!ok) continue;
+		let score = match(t, p), alias = '';
+		// Aliases are front-matter, so only for notes the viewer can read.
+		if (L >= A.READ) for (const a of fmAliases(e.fm)) { const sa = match(a.toLowerCase(), p); if (sa > score) { score = sa; alias = a; } }
+		if (score < 0) continue;
+		if (alias) { scored.push({ score: score + (e.kind === 'note' ? 2 : 0) - p.length / 200, e, L, alias }); continue; }
 		if (e.kind === 'note') score += 2;
 		if (e.kind === 'locked' || e.kind === 'file') score -= 3;
 		score -= p.length / 200;
 		scored.push({ score, e, L });
 	}
-	return scored.sort((a, b) => b.score - a.score).slice(0, limit).map(({ e, L }) => entryOut(e, L));
+	return scored.sort((a, b) => b.score - a.score).slice(0, limit).map(({ e, L, alias }) => ({ ...entryOut(e, L), ...(alias ? { alias } : {}) }));
 }
 
 function tree(dir, v) {
@@ -224,7 +437,7 @@ function graph(v, center, depth = 1) {
 
 function unlinked(p, v) {
 	const e = idx.get(p); if (!e) return [];
-	const names = [...new Set([e.title, e.path.split('/').pop().replace(/\.(md|markdown|mdx)$/i, '')])].filter((n) => n.length >= 4 && !/^(claude|readme|index|notes?)$/i.test(n));
+	const names = [...new Set([e.title, e.path.split('/').pop().replace(/\.(md|markdown|mdx)$/i, ''), ...fmAliases(e.fm)])].filter((n) => n.length >= 4 && !/^(claude|readme|index|notes?)$/i.test(n));
 	const linked = new Set(idx.backlinkRows(p));
 	const out = new Map();
 	for (const n of names) {
@@ -235,7 +448,7 @@ function unlinked(p, v) {
 		for (const r of rows) {
 			if (r.path === p || linked.has(r.path) || out.has(r.path)) continue;
 			const s = idx.get(r.path); if (!s || A.level(s, v) < A.READ) continue;
-			out.set(r.path, { path: r.path, title: s.title, snippet: esc(r.snip).replace(/\x01/g, '<mark>').replace(/\x02/g, '</mark>') });
+			out.set(r.path, { path: r.path, title: s.title, snippet: esc(r.snip).replace(/\x01/g, '<mark>').replace(/\x02/g, '</mark>'), writable: A.level(s, v) === A.WRITE || undefined });
 		}
 	}
 	return [...out.values()].slice(0, 30);
@@ -268,7 +481,14 @@ function noteJson(p, v, { render = true } = {}) {
 	const text = readVault(p);
 	const out = { ...base, hash: e.hash, markdown: text, visibility: A.zoneOf(p) ? 'personal' : A.visibilityOf(e), readOnly: A.isReadOnlyArea(p) };
 	if (render) {
-		if (e.kind === 'note') { const r = renderMarkdown(text, linkEnv(v, p)); out.html = r.html; out.outline = r.outline; out.fm = r.fm; }
+		if (e.kind === 'note') {
+			const r = renderMarkdown(text, { ...linkEnv(v, p), tasks: L === A.WRITE });
+			out.html = r.html; out.outline = r.outline; out.fm = r.fm;
+			if (r.cssclasses.length) out.cssclasses = r.cssclasses;
+			out.count = wordCount(splitFrontMatter(text).body);
+			const dd = dailyDateOf(p);
+			if (dd) out.daily = { date: D.iso(dd), prev: D.iso(D.addDays(dd, -1)), next: D.iso(D.addDays(dd, 1)) };
+		}
 		else out.html = renderPlain(text);
 		out.backlinks = backlinksFor(p, v);
 		const z = A.zoneOf(p); if (z) out.personal = { root: z.root, section: z.section, mode: A.sectionMode(z.owner, z.section) };
@@ -288,7 +508,7 @@ function llmsTxt(v) {
 	t += `- [Search](${u}/api/v1/search?q=term): full-text search with snippets; \`limit\`, \`offset\`, \`prefix\`\n`;
 	t += `- [Note](${u}/api/v1/note?path=PATH): JSON with markdown, front-matter, backlinks and outline (\`render=0\` skips HTML)\n`;
 	t += `- [Raw](${u}/api/v1/raw?path=PATH): the markdown file itself\n`;
-	t += `- [Tags](${u}/api/v1/tags), [Recent](${u}/api/v1/recent), [Graph](${u}/api/v1/graph), [Backlinks](${u}/api/v1/backlinks?path=PATH)\n\n`;
+	t += `- [Tags](${u}/api/v1/tags), [Recent](${u}/api/v1/recent), [Graph](${u}/api/v1/graph), [Backlinks](${u}/api/v1/backlinks?path=PATH) (with the linking line as \`context\`), [Outgoing links](${u}/api/v1/outgoing?path=PATH) (unresolved ones marked \`missing\`), [Random note](${u}/api/v1/random)\n\n`;
 	for (const [g, list] of groups) {
 		t += `## ${g} (${list.length})\n\n`;
 		for (const e of list.slice(0, 400)) t += `- [${e.title.replace(/[\[\]]/g, '')}](${u}/api/v1/raw?path=${encodeURIComponent(e.path)}): ${e.path}\n`;
@@ -407,14 +627,14 @@ function themeAttr(req) {
 	return t === 'light' ? 'light' : (t === 'dark' || t === 'amoled') ? 'dark' : '';
 }
 function shell(req, res, v, status = 200) {
-	const html = SHELL.replaceAll('{{VERSION}}', UI_VERSION).replaceAll('{{BUILD}}', BUILD).replace('{{THEME}}', themeAttr(req)).replaceAll('{{SITE}}', esc(config().siteName))
+	const html = SHELL.replaceAll('{{VERSION}}', UI_VERSION).replaceAll('{{BUILD}}', BUILD).replace('{{THEME}}', themeAttr(req)).replaceAll('{{SITE}}', esc(config().siteName)).replace('{{LOCKUP}}', lockup(26)).replace('{{MARK}}', mark(28))
 		.replace('{{MODE}}', v.allowed ? 'app' : 'public').replace('{{COOKIE_DOMAIN}}', esc(config().themeCookieDomain || ''));
 	baseHeaders(res);
 	send(res, status, html, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store, no-transform' });
 }
 function page(res, status, title, bodyHtml) {
 	baseHeaders(res);
-	const html = `<!doctype html><html lang="en-GB"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${esc(title)}</title><meta name="robots" content="noindex,nofollow"><link rel="stylesheet" href="/static/app.css?v=${BUILD}"><link rel="icon" href="/static/icon.svg"></head><body class="plainpage"><main class="card-page"><a class="brand" href="/"><img src="/static/icon.svg" alt="" width="32" height="32"> dnaie_md</a>${bodyHtml}</main></body></html>`;
+	const html = `<!doctype html><html lang="en-GB"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${esc(title)}</title><meta name="robots" content="noindex,nofollow"><link rel="stylesheet" href="/static/app.css?v=${BUILD}"><link rel="icon" href="/static/md-favicon.svg?v=${BUILD}" type="image/svg+xml"><link rel="icon" href="/static/md-favicon-32.png?v=${BUILD}" sizes="32x32" type="image/png"></head><body class="plainpage"><main class="card-page"><a class="brand" href="/" aria-label="dnaie_md home">${lockup(26)}</a>${bodyHtml}</main></body></html>`;
 	send(res, status, html, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store, no-transform' });
 }
 
@@ -429,7 +649,7 @@ function serveStatic(req, res, rel) {
 	send(res, 200, fs.readFileSync(f), { 'Content-Type': ct, 'Cache-Control': 'public, max-age=31536000, immutable' });
 }
 
-const APP_ROUTES = /^\/(?:$|n\/|f\/|search$|tags(?:\/|$)|graph$|recent$|settings$|edit\/|new$|history\/)/;
+const APP_ROUTES = /^\/(?:$|n\/|f\/|search$|tags(?:\/|$)|graph$|recent$|settings$|edit\/|new$|history\/|random$|today$|daily\/)/;
 
 // ---- Public static folders (config mounts), e.g. a download page ----
 const MOUNT_TYPES = { ...STATIC_TYPES, '.html': 'text/html; charset=utf-8', '.json': 'application/json; charset=utf-8', '.sh': 'text/plain; charset=utf-8', '.ps1': 'text/plain; charset=utf-8',
@@ -458,14 +678,32 @@ function serveMount(req, res, prefix, dir, rest) {
 }
 
 // ---- Images in the vault (shown in notes; the viewer must be able to read the note's folder) ----
-const IMG_TYPES = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.avif': 'image/avif' };
+const IMG_TYPES = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.avif': 'image/avif',
+	'.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.ogg': 'audio/ogg', '.oga': 'audio/ogg', '.wav': 'audio/wav', '.flac': 'audio/flac',
+	'.webm': 'video/webm', '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.mov': 'video/quicktime', '.ogv': 'video/ogg', '.pdf': 'application/pdf' };
+/** Attachments in the vault (images, audio, video, PDF). The viewer must be able to read that path. Range requests
+ *  (206) let audio and video seek. */
 function serveVaultImage(req, res, v, rel) {
 	let p; try { p = cleanPath(decodeURIComponent(rel)); } catch { p = null; }
 	if (!p || !idx.isAttachment(p) || A.level({ path: p, kind: 'file', is_dir: false, fm: {} }, v) < A.READ) { baseHeaders(res); return send(res, 404, 'Not found'); }
 	const f = vaultFile(p);
-	if (!f || !fs.existsSync(f) || fs.statSync(f).size > 25 * 1024 * 1024) { baseHeaders(res); return send(res, 404, 'Not found'); }
+	let st; try { st = f && fs.statSync(f); } catch { st = null; }
+	if (!st || !st.isFile() || st.size > 200 * 1024 * 1024) { baseHeaders(res); return send(res, 404, 'Not found'); }
 	baseHeaders(res);
-	return send(res, 200, fs.readFileSync(f), { 'Content-Type': IMG_TYPES[path.extname(f).toLowerCase()] || 'application/octet-stream', 'Cache-Control': 'private, max-age=300' });
+	const type = IMG_TYPES[path.extname(f).toLowerCase()] || 'application/octet-stream';
+	const h = { 'Content-Type': type, 'Cache-Control': 'private, max-age=300', 'Accept-Ranges': 'bytes' };
+	if (type === 'application/pdf') h['Content-Disposition'] = `inline; filename="${p.split('/').pop().replace(/[^\w. -]/g, '_')}"`;
+	const m = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range || ''));
+	if (m && (m[1] || m[2])) {
+		let start = m[1] ? Number(m[1]) : Math.max(0, st.size - Number(m[2]));
+		let end = m[1] && m[2] ? Math.min(Number(m[2]), st.size - 1) : st.size - 1;
+		if (start > end || start >= st.size) { res.writeHead(416, { 'Content-Range': `bytes */${st.size}` }); return res.end(); }
+		res.writeHead(206, { ...h, 'Content-Range': `bytes ${start}-${end}/${st.size}`, 'Content-Length': end - start + 1 });
+		if (req.method === 'HEAD') return res.end();
+		return fs.createReadStream(f, { start, end }).pipe(res);
+	}
+	if (st.size > 25 * 1024 * 1024) { res.writeHead(200, { ...h, 'Content-Length': st.size }); return req.method === 'HEAD' ? res.end() : fs.createReadStream(f).pipe(res); }
+	return send(res, 200, fs.readFileSync(f), h);
 }
 
 function checkCsrf(req, session) {
@@ -518,18 +756,30 @@ async function api(req, res, url, ctx) {
 		if (token || !session) throw httpError(403, 'Uploads need a signed-in person');
 		const cu = config().uploads || {};
 		const max = Math.max(1, Number(cu.maxBytes) || 10485760);
-		const m = /^(.{1,80}?)\.(png|jpe?g|gif|webp|avif)$/i.exec(String(q.get('name') || '').trim());
-		if (!m) throw httpError(415, 'Only images can be uploaded (png, jpg, gif, webp, avif)');
+		const m = /^(.{1,80}?)\.(png|jpe?g|gif|webp|avif|mp3|m4a|ogg|wav|flac|webm|mp4|mov|pdf)$/i.exec(String(q.get('name') || '').trim());
+		if (!m) throw httpError(415, 'Only images, audio, video or PDF files can be uploaded');
 		const ext = m[2].toLowerCase() === 'jpeg' ? 'jpg' : m[2].toLowerCase();
-		const dir = cleanPath(String(q.get('dir') ?? (cu.folder || 'Attachments')));
+		// Folder: ?dir=, else Obsidian's attachmentFolderPath (./x = next to the note), else uploads.folder.
+		let obs = '';
+		try { obs = String(JSON.parse(fs.readFileSync(path.join(VAULT, '.obsidian', 'app.json'), 'utf8')).attachmentFolderPath || ''); } catch { /* none */ }
+		const noteDir = path.posix.dirname(cleanPath(String(q.get('note') || '')) || 'x');
+		if (obs === '/' ) obs = '';
+		else if (obs.startsWith('./')) obs = path.posix.normalize((noteDir === '.' ? '' : noteDir + '/') + obs.slice(2)).replace(/^\.$/, '');
+		const dir = cleanPath(String(q.get('dir') ?? (obs || cu.folder || 'Attachments')));
 		if (dir === null || dir.split('/').some((s) => s.startsWith('.') || s.length > 120)) throw httpError(400, 'bad folder');
 		const body = await readRaw(req, max);
 		if (!body.length) throw httpError(400, 'The file is empty');
 		const MAGIC = { png: (b) => b.length > 8 && b[0] === 0x89 && b.toString('latin1', 1, 4) === 'PNG', jpg: (b) => b.length > 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff,
 			gif: (b) => /^GIF8[79]a$/.test(b.toString('latin1', 0, 6)), webp: (b) => b.toString('latin1', 0, 4) === 'RIFF' && b.toString('latin1', 8, 12) === 'WEBP',
-			avif: (b) => b.toString('latin1', 4, 8) === 'ftyp' && /^avi[fs]$/.test(b.toString('latin1', 8, 12)) };
-		if (!MAGIC[ext](body)) throw httpError(415, `That file is not a ${ext.toUpperCase()} image`);
-		const base = slugify(m[1]).slice(0, 60) || 'image';
+			avif: (b) => b.toString('latin1', 4, 8) === 'ftyp' && /^avi[fs]$/.test(b.toString('latin1', 8, 12)),
+			mp3: (b) => b.toString('latin1', 0, 3) === 'ID3' || (b[0] === 0xff && (b[1] & 0xe0) === 0xe0), m4a: (b) => b.toString('latin1', 4, 8) === 'ftyp',
+			mp4: (b) => b.toString('latin1', 4, 8) === 'ftyp', mov: (b) => b.toString('latin1', 4, 8) === 'ftyp' || b.toString('latin1', 4, 8) === 'moov',
+			ogg: (b) => b.toString('latin1', 0, 4) === 'OggS', wav: (b) => b.toString('latin1', 0, 4) === 'RIFF' && b.toString('latin1', 8, 12) === 'WAVE',
+			flac: (b) => b.toString('latin1', 0, 4) === 'fLaC', webm: (b) => b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3,
+			pdf: (b) => b.toString('latin1', 0, 5) === '%PDF-' };
+		if (!MAGIC[ext](body)) throw httpError(415, `That file is not a ${ext.toUpperCase()} file`);
+		// Keep readable names ("Pasted image 20261208221500.png", as Obsidian names them); no path or link characters.
+		const base = m[1].normalize('NFC').replace(/[^\p{L}\p{N} _().-]+/gu, '-').replace(/\s+/g, ' ').replace(/^[\s.-]+|[\s.-]+$/g, '').slice(0, 60) || 'file';
 		let rel = '', f = null;
 		for (let i = 1; i < 500; i++) {
 			rel = (dir ? dir + '/' : '') + base + (i > 1 ? '-' + i : '') + '.' + ext;
@@ -546,7 +796,9 @@ async function api(req, res, url, ctx) {
 		});
 		await gitv.commit([rel], `Upload ${rel}`, v);
 		idx.update();
-		return json(res, 200, { path: rel, embed: `![[${rel}]]` });
+		const bn = rel.split('/').pop();
+		const unique = idx.attachmentPaths().filter((x) => x.split('/').pop().toLowerCase() === bn.toLowerCase()).length === 1;
+		return json(res, 200, { path: rel, embed: `![[${unique ? bn : rel}]]` });
 	}
 	case 'GET /api/v1/export': {
 		if (!session || !v.editor) return notFound();
@@ -618,7 +870,7 @@ async function api(req, res, url, ctx) {
 	}
 	case 'GET /api/v1/search': {
 		const pre = cleanPath(q.get('prefix') || '') ?? '';
-		return json(res, 200, search(q.get('q') || '', v, { limit: Math.min(100, Number(q.get('limit')) || 20), offset: Math.max(0, Number(q.get('offset')) || 0), prefix: pre }));
+		return json(res, 200, search(q.get('q') || '', v, { limit: Math.min(100, Number(q.get('limit')) || 20), offset: Math.max(0, Number(q.get('offset')) || 0), prefix: pre, sort: String(q.get('sort') || '') }));
 	}
 	case 'GET /api/v1/switch': return json(res, 200, { items: switcher(q.get('q'), v) });
 	case 'GET /api/v1/tags': {
@@ -638,6 +890,107 @@ async function api(req, res, url, ctx) {
 	}
 	case 'GET /api/v1/backlinks': { const p = path_(); if (levelOf(p, v) < A.TITLE) return notFound(); return json(res, 200, backlinksFor(p, v)); }
 	case 'GET /api/v1/unlinked': { const p = path_(); if (levelOf(p, v) < A.READ) return notFound(); return json(res, 200, { items: unlinked(p, v) }); }
+	case 'GET /api/v1/outgoing': {
+		// Links from this note: resolved ones the viewer may see, plus unresolved [[targets]] (with a create link).
+		const p = path_(); if (levelOf(p, v) < A.READ) return notFound();
+		const items = []; const seen = new Set(); let privateCount = 0;
+		for (const r of idx.outlinkDetail(p)) {
+			const key = r.dst || 'raw:' + r.raw.toLowerCase();
+			if (seen.has(key)) continue; seen.add(key);
+			if (!r.dst) { if (r.kind === 'wiki' && !idx.resolveMedia(r.raw, p) && !idx.resolveImage(r.raw, p, true)) items.push({ raw: r.raw, missing: true }); continue; }
+			if (r.dst === p) continue;
+			const e = idx.get(r.dst); const L = A.level(e, v);
+			if (L >= A.TITLE) items.push({ path: r.dst, title: e.title, raw: r.raw });
+			else if (A.zoneOf(r.dst) && A.personalLinkMode(r.dst) === 'stub') privateCount++;
+		}
+		return json(res, 200, { items, privateCount });
+	}
+	case 'POST /api/v1/daily': {
+		// Open (or create from its template) the daily note for a date in the person's own time zone.
+		const b = await readJson(req);
+		const t = D.fromIso(b.date) || (() => { const n = nowFrom(b); return { y: n.y, m: n.m, d: n.d }; })();
+		const p = dailyPath(t);
+		if (!p) throw httpError(400, 'The daily-notes folder or format is not usable');
+		const e = idx.get(p);
+		const nav = { date: D.iso(t), prev: D.iso(D.addDays(t, -1)), next: D.iso(D.addDays(t, 1)) };
+		if (e) { if (A.level(e, v) < A.TITLE) return notFound(); return json(res, 200, { path: p, created: false, ...nav }); }
+		if (b.create === false) return json(res, 200, { path: p, exists: false, ...nav });
+		const c = dailyConf(), tc = templatesConf();
+		const tpl = c.template ? templateText(c.template, v) : null;
+		const now = { ...nowFrom(b), y: t.y, m: t.m, d: t.d };
+		const title = mdExt(p.split('/').pop());
+		const content = tpl !== null ? D.fillTemplate(tpl, { title, now, dateFormat: tc.dateFormat, timeFormat: tc.timeFormat }) : `# ${title}\n\n`;
+		const r = await saveNote(p, content, v, { message: `Daily note ${title}` });
+		return json(res, 200, { path: r.path, created: true, ...nav });
+	}
+	case 'GET /api/v1/templates': {
+		const tc = templatesConf();
+		const pre = tc.folder ? tc.folder + '/' : '';
+		const items = visible(v).filter(({ e, L }) => L >= A.READ && e.kind === 'note' && (!pre || e.path.startsWith(pre))).map(({ e }) => ({ path: e.path, title: e.title })).sort((a, b) => a.path.localeCompare(b.path)).slice(0, 300);
+		return json(res, 200, { folder: tc.folder, items, newNote: v.uid ? A.getPrefs(v.uid).newNoteTemplate || '' : '' });
+	}
+	case 'POST /api/v1/template/apply': {
+		// Fill a template ({{title}}, {{date}}, {{time}}, {{date:FORMAT}}) and merge it into the given note text.
+		const b = await readJson(req, 3 * 1024 * 1024);
+		const tpl = templateText(b.template, v);
+		if (tpl === null) return notFound();
+		const tc = templatesConf();
+		const filled = D.fillTemplate(tpl, { title: String(b.title || '').slice(0, 200), now: nowFrom(b), dateFormat: tc.dateFormat, timeFormat: tc.timeFormat });
+		return json(res, 200, mergeTemplate(String(b.content ?? ''), filled, b.at));
+	}
+	case 'GET /api/v1/random': {
+		const list = visible(v).filter(({ e, L }) => L >= A.READ && e.kind === 'note');
+		if (!list.length) return notFound();
+		return json(res, 200, { path: list[Math.floor(Math.random() * list.length)].e.path });
+	}
+	case 'POST /api/v1/note/task': {
+		// Tick or untick one task. index = the checkbox number, line = its body line (both must still match).
+		const b = await readJson(req); const p = cleanPath(String(b.path || ''));
+		const e = p && idx.get(p);
+		if (!e || e.kind !== 'note' || A.level(e, v) < A.WRITE) throw httpError(403, 'You cannot edit this note');
+		const text = readVault(p);
+		const conflict = () => Object.assign(httpError(409, 'This note changed since you opened it; reload to see the latest'), { extra: { conflict: true, hash: e.hash } });
+		if (b.baseHash !== undefined && sha256(text).slice(0, 16) !== b.baseHash) throw conflict();
+		const body = splitFrontMatter(text).body;
+		const fmLines = text.slice(0, text.length - body.length).split('\n').length - 1;
+		const lines = taskLines(body); const line = lines[Number(b.index)];
+		if (line === undefined || line < 0 || (b.line !== undefined && Number(b.line) !== line)) throw conflict();
+		const all = text.split('\n'); const n = fmLines + line;
+		const m = /^(\s*(?:>\s?)*\s*(?:[-*+]|\d+[.)])\s+\[)([^\]\n])(\])/u.exec(all[n] || '');
+		if (!m) throw conflict();
+		const next = b.done === undefined ? (m[2] === ' ' ? 'x' : ' ') : (b.done ? 'x' : ' ');
+		all[n] = m[1] + next + all[n].slice(m[1].length + m[2].length);
+		const r = await saveNote(p, all.join('\n'), v, { baseHash: e.hash, message: `${next === 'x' ? 'Done' : 'Reopen'}: task in ${p}` });
+		return json(res, 200, { ...r, status: next });
+	}
+	case 'POST /api/v1/note/link-mention': {
+		// Turn the first plain-text mention of target (title, file name or alias) in path into a [[link]].
+		const b = await readJson(req); const p = cleanPath(String(b.path || '')); const t = cleanPath(String(b.target || ''));
+		const e = p && idx.get(p), te = t && idx.get(t);
+		if (!e || e.kind !== 'note' || A.level(e, v) < A.WRITE) throw httpError(403, 'You cannot edit that note');
+		if (!te || A.level(te, v) < A.READ) return notFound();
+		const text = readVault(p);
+		if (b.baseHash !== undefined && sha256(text).slice(0, 16) !== b.baseHash) throw Object.assign(httpError(409, 'That note changed; reload'), { extra: { conflict: true } });
+		const base = t.split('/').pop().replace(/\.md$/i, '');
+		const names = [...new Set([te.title, base, ...fmAliases(te.fm)])].filter((x) => x.length >= 2).sort((a, c) => c.length - a.length);
+		const body = splitFrontMatter(text).body; const off = text.length - body.length;
+		const lines = body.split('\n'); const code = codeMask(lines);
+		let pos = 0, done = null;
+		for (let i = 0; i < lines.length && !done; pos += lines[i].length + 1, i++) {
+			if (code[i]) continue;
+			// Blank out links, code spans and comments so a mention inside them is never rewritten.
+			const masked = lines[i].replace(/!?\[\[[^\]]*\]\]|\[[^\]\n]*\]\([^)\n]*\)|`[^`\n]*`|%%.*?%%|https?:\/\/\S+/g, (x) => '\0'.repeat(x.length));
+			for (const nm of names) {
+				const re = new RegExp(`(^|[^\\p{L}\\p{N}_])(${nm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})(?=$|[^\\p{L}\\p{N}_])`, 'iu');
+				const m = re.exec(masked);
+				if (m) { done = { at: off + pos + m.index + m[1].length, text: lines[i].substr(m.index + m[1].length, m[2].length) }; break; }
+			}
+		}
+		if (!done) throw httpError(404, 'No plain mention found');
+		const link = done.text === base ? `[[${base}]]` : `[[${base}|${done.text}]]`;
+		const next = text.slice(0, done.at) + link + text.slice(done.at + done.text.length);
+		return json(res, 200, await saveNote(p, next, v, { baseHash: e.hash, message: `Link ${base} in ${p}` }));
+	}
 	case 'GET /api/v1/graph': {
 		const c = q.get('path') ? cleanPath(q.get('path')) : '';
 		if (c && levelOf(c, v) < A.TITLE) return notFound();
@@ -707,11 +1060,21 @@ async function api(req, res, url, ctx) {
 		if (!e || A.level(e, v) < A.WRITE) throw httpError(403, 'You cannot move this note');
 		if (!to || idx.get(to) || fs.existsSync(vaultFile(to) || '/nonexistent-x')) throw httpError(409, 'A note already exists there');
 		checkWritablePath(to, v);
+		// Work out every rewrite first (links resolve against the old name), then move and write, then one commit.
+		const plan = b.updateLinks === false ? { writes: [], updated: [], notUpdated: [], hidden: 0 } : planLinkRewrites(from, to, v);
 		fs.mkdirSync(path.dirname(vaultFile(to)), { recursive: true });
 		fs.renameSync(vaultFile(from), vaultFile(to)); pruneEmpty(from);
-		const rev = await gitv.commit([from, to], `Move ${from} to ${to}`, v);
+		await quota.serial(() => {
+			for (const w of plan.writes) {
+				const f = vaultFile(w.path === from ? to : w.path); if (!f) continue;
+				const tmp = f + '.tmp-' + process.pid; fs.writeFileSync(tmp, w.text); fs.renameSync(tmp, f);
+			}
+		});
+		quota.recount();
+		const changed = plan.writes.map((w) => (w.path === from ? to : w.path));
+		const rev = await gitv.commit([...new Set([from, to, ...changed])], `Move ${from} to ${to}${plan.updated.length ? `; links updated in ${plan.updated.length} note(s)` : ''}`, v);
 		idx.update();
-		return json(res, 200, { ok: true, path: to, rev });
+		return json(res, 200, { ok: true, path: to, rev, updated: plan.updated, notUpdated: plan.notUpdated, hiddenNotUpdated: plan.hidden || undefined });
 	}
 	case 'GET /api/v1/prefs': {
 		if (!session) return notFound();
@@ -910,7 +1273,7 @@ async function handle(req, res) {
 		const allow = Object.keys(c.mounts || {}).map((m) => `Allow: ${m}/\n`).join('');
 		return send(res, 200, `User-agent: *\n${allow}Disallow: /\n`, { 'Content-Type': 'text/plain' });
 	}
-	if (p === '/favicon.ico') return redirect(res, '/static/icon.svg', 301);
+	if (p === '/favicon.ico') return redirect(res, `/static/md-favicon-32.png?v=${BUILD}`, 302);
 
 	if (!rateLimit('ip:' + ip, 600, 300)) { baseHeaders(res); return json(res, 429, { error: 'Too many requests' }); }
 

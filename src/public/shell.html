@@ -9,8 +9,9 @@
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="#F4F8F6" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#0b1714" media="(prefers-color-scheme: dark)">
-<link rel="icon" href="/static/icon.svg">
-<link rel="manifest" href="/static/manifest.webmanifest">
+<link rel="icon" href="/static/md-favicon.svg?v={{BUILD}}" type="image/svg+xml"><link rel="icon" href="/static/md-favicon-32.png?v={{BUILD}}" sizes="32x32" type="image/png">
+<link rel="apple-touch-icon" href="/static/md-apple-180.png?v={{BUILD}}">
+<link rel="manifest" href="/static/manifest.webmanifest?v={{BUILD}}">
 <link rel="preload" href="/static/fonts/recursive-latin-casl-normal.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/static/app.css?v={{BUILD}}">
 <script src="/static/app.js?v={{BUILD}}" type="module"></script>
@@ -19,9 +20,10 @@
 <a class="skip" href="#main">Skip to the note</a>
 <header class="topbar">
 	<button class="icon-btn only-narrow" id="navBtn" aria-label="Open the file list" aria-expanded="false" aria-controls="sidebar"><svg><use href="/static/icons.svg?v={{BUILD}}#menu"/></svg></button>
-	<a class="brand" href="/"><img src="/static/icon.svg" alt="" width="28" height="28"><span>dnaie<b>_md</b></span></a>
+	<a class="brand" href="/" aria-label="dnaie_md home">{{LOCKUP}}{{MARK}}</a>
 	<button class="search-trigger" id="switchBtn" aria-label="Search and jump to a note (Ctrl K)"><svg><use href="/static/icons.svg?v={{BUILD}}#search"/></svg><span class="only-wide">Search or jump to…</span><kbd class="only-wide">Ctrl K</kbd></button>
 	<nav class="top-actions" aria-label="Main">
+		<button class="icon-btn" id="cmdBtn" aria-label="Commands (Ctrl P)" title="Commands (Ctrl P)"><svg><use href="/static/icons.svg?v={{BUILD}}#command"/></svg></button>
 		<a class="icon-btn" href="/new" id="newBtn" aria-label="New note" title="New note"><svg><use href="/static/icons.svg?v={{BUILD}}#plus"/></svg></a>
 		<a class="icon-btn only-wide" href="/graph" aria-label="Link graph" title="Link graph"><svg><use href="/static/icons.svg?v={{BUILD}}#graph"/></svg></a>
 		<button class="icon-btn" id="themeBtn" aria-label="Switch light or dark" title="Light or dark"><svg><use href="/static/icons.svg?v={{BUILD}}#theme"/></svg></button>

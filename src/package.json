@@ -1,6 +1,6 @@
 {
   "name": "dnaie-notes",
-  "version": "2026.12.8",
+  "version": "2026.12.12",
   "private": true,
   "description": "dnaie_md: a self-hosted markdown knowledge base for people and AI, with sign-in by Retesseo account. Code by JustSimplyDnaie (https://dnaie.com).",
   "type": "module",
@@ -14,6 +14,8 @@
   "dependencies": {
     "highlight.js": "^11.12.0",
     "markdown-it": "^15.0.3",
+    "markdown-it-footnote": "^4.0.0",
+    "temml": "^0.14.0",
     "yaml": "^2.9.1"
   },
   "license": "Apache-2.0",
