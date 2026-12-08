@@ -1,6 +1,6 @@
 {
   "name": "dnaie-notes",
-  "version": "2026.12.5",
+  "version": "2026.12.6",
   "private": true,
   "description": "dnaie Notes: a self-hosted markdown knowledge base for people and AI, with sign-in by Retesseo account. Code by JustSimplyDnaie (https://dnaie.com).",
   "type": "module",

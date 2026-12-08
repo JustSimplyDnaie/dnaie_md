@@ -61,7 +61,14 @@ export const anonViewer = () => ({ kind: 'anon', uid: '', editor: false, team: f
 export const localViewer = () => ({ kind: 'local', uid: config().owner, owner: true, editor: true, team: true, allowed: true });
 export function tokenViewer(t) {
 	const owner = personViewer(t.owner);
-	return { kind: 'token', uid: t.owner, tokenId: t.id, scopes: t.scopes, editor: false, team: false, allowed: owner.editor };
+	return { kind: 'token', uid: t.owner, name: t.name, tokenId: t.id, scopes: t.scopes, editor: false, team: false, allowed: owner.editor };
+}
+/** May this token write (create, edit, append) at path p? Write prefixes never reach past the read scope. */
+export function tokenCanWrite(v, p) {
+	if (v.kind !== 'token' || !v.allowed || isReadOnlyArea(p)) return false;
+	const z = zoneOf(p);
+	if (!prefixOk(v.scopes?.write, p)) return false;
+	return z ? v.uid === z.owner && prefixOk(v.scopes?.personal, p) : prefixOk(v.scopes?.read, p);
 }
 
 /** Personal zone of a path: { root, owner, section } or null. Files straight in the root have section ''. */
@@ -111,12 +118,13 @@ export function level(e, v) {
 	if (v.kind === 'local') return canEdit(READ);
 	if (z) {
 		if (v.kind === 'person' && v.uid === z.owner && v.allowed) return canEdit(READ);
-		if (v.kind === 'token') return v.allowed && v.uid === z.owner && (v.scopes?.personal || []).includes(z.root) ? READ : NONE;
+		// Token personal scopes are zone roots ("Personal") or folders inside one ("Personal/dnAI-e").
+		if (v.kind === 'token') return v.allowed && v.uid === z.owner && prefixOk(v.scopes?.personal, e.path) ? (tokenCanWrite(v, e.path) && (e.kind === 'note' || e.kind === 'text') ? WRITE : READ) : NONE;
 		const mode = sectionMode(z.owner, z.section);
 		if (v.kind === 'anon' || !v.allowed) return mode === 'public' && config().public.enabled && v.kind === 'anon' ? READ : NONE;
 		return { hidden: NONE, name: NAME, titles: TITLE, team: READ, public: READ }[mode] ?? NONE;
 	}
-	if (v.kind === 'token') return v.allowed && prefixOk(v.scopes?.read, e.path) ? READ : NONE;
+	if (v.kind === 'token') return v.allowed && prefixOk(v.scopes?.read, e.path) ? (tokenCanWrite(v, e.path) && (e.kind === 'note' || e.kind === 'text') ? WRITE : READ) : NONE;
 	if (v.kind === 'person' && v.editor) return canEdit(READ);
 	const vis = visibilityOf(e);
 	if (v.kind === 'person' && v.team && (vis === 'team' || vis === 'public')) return READ;

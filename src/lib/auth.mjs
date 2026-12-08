@@ -225,11 +225,11 @@ export function useInvite(code, uid, name) {
 	return { ...inv, role };
 }
 
-// ---- API tokens (read-only for agents; "import" scope for pushes from other tools) ----
-export function createToken({ name, owner, read = [''], personal = [], imports = [], days = 0 }) {
+// ---- API tokens: read scopes for agents, optional write scopes (create/edit/append notes), "import" for pushes ----
+export function createToken({ name, owner, read = [''], personal = [], write = [], imports = [], days = 0 }) {
 	const id = rand(6).replace(/[-_]/g, 'x');
 	const tokenSecret = 'dnn_' + id + '_' + rand(32);
-	const scopes = { read, personal, import: imports };
+	const scopes = { read, personal, write, import: imports };
 	open().prepare('INSERT INTO tokens (id, hash, name, owner, scopes, created, expires) VALUES (?,?,?,?,?,?,?)')
 		.run(id, sha256(tokenSecret), String(name).slice(0, 80), owner, JSON.stringify(scopes), Date.now(), days ? Date.now() + days * DAY : 0);
 	return { id, token: tokenSecret, scopes };
@@ -249,6 +249,35 @@ export function tokenFrom(req) {
 	if (!t || t.revoked || (t.expires && Date.now() > t.expires)) return false;
 	if (Date.now() - t.last_used > 60000) open().prepare('UPDATE tokens SET last_used = ? WHERE id = ?').run(Date.now(), t.id);
 	return { ...t, scopes: JSON.parse(t.scopes) };
+}
+
+// ---- One-time pickup: hand a new token to an agent without putting it in a message ----
+// The token is stored encrypted with a key derived from the pickup code (only its hash is kept), fetched
+// once with POST /api/v1/pickup, then deleted. Codes last at most 48 hours.
+function pickupKey(code) { return crypto.createHash('sha256').update('dnaie-notes-pickup|' + code).digest(); }
+export function createPickup(token, hours = 24) {
+	const code = 'pk_' + rand(24);
+	const iv = crypto.randomBytes(12);
+	const c = crypto.createCipheriv('aes-256-gcm', pickupKey(code), iv);
+	const enc = Buffer.concat([c.update(token, 'utf8'), c.final()]);
+	const blob = Buffer.concat([iv, c.getAuthTag(), enc]).toString('base64');
+	const db = open();
+	db.exec('CREATE TABLE IF NOT EXISTS pickups (hash TEXT PRIMARY KEY, blob TEXT NOT NULL, expires INTEGER NOT NULL)');
+	db.prepare('INSERT INTO pickups (hash, blob, expires) VALUES (?,?,?)').run(sha256(code), blob, Date.now() + Math.min(48, Math.max(1, hours)) * 3600000);
+	return code;
+}
+export function redeemPickup(code) {
+	if (!/^pk_[A-Za-z0-9_-]{20,60}$/.test(String(code))) return null;
+	const db = open();
+	db.exec('CREATE TABLE IF NOT EXISTS pickups (hash TEXT PRIMARY KEY, blob TEXT NOT NULL, expires INTEGER NOT NULL)');
+	db.prepare('DELETE FROM pickups WHERE expires < ?').run(Date.now());
+	const r = db.prepare('SELECT blob FROM pickups WHERE hash = ?').get(sha256(code));
+	if (!r) return null;
+	db.prepare('DELETE FROM pickups WHERE hash = ?').run(sha256(code));
+	const b = Buffer.from(r.blob, 'base64');
+	const d = crypto.createDecipheriv('aes-256-gcm', pickupKey(code), b.subarray(0, 12));
+	d.setAuthTag(b.subarray(12, 28));
+	return Buffer.concat([d.update(b.subarray(28)), d.final()]).toString('utf8');
 }
 
 /** Work out who is asking. */

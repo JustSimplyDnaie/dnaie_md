@@ -298,6 +298,7 @@ function checkWritablePath(p, v) {
 	if (parts.some((s) => s.startsWith('.') || s.length > 120)) throw httpError(400, 'Folder and file names cannot start with a dot');
 	const e = idx.get(p);
 	if (e) { if (A.level(e, v) < A.WRITE) throw httpError(403, 'You cannot edit this note'); return; }
+	if (v.kind === 'token') { if (!A.tokenCanWrite(v, p)) throw httpError(403, 'This token cannot write there'); return; }
 	// New note: editors anywhere outside Personal zones; a zone only by its owner.
 	const z = A.zoneOf(p);
 	if (z ? !(v.kind === 'person' && v.uid === z.owner && v.allowed) : !v.editor) throw httpError(403, 'You cannot create notes here');
@@ -463,12 +464,17 @@ async function api(req, res, url, ctx) {
 	if (p0 === '/api/ui-version') return json(res, 200, { version: UI_VERSION });
 	const publicMode = !v.allowed && v.kind === 'anon' && config().public.enabled;
 	if (!v.allowed && !publicMode) return json(res, session ? 403 : 401, { error: session ? 'Your account does not have access yet' : 'Sign in first', login: '/auth/login' });
-	if (token && method !== 'GET' && method !== 'HEAD' && p0 !== '/api/v1/import') return json(res, 405, { error: 'API tokens are read-only' });
+	// Tokens may write only through these, and only with a write scope (checked per path in saveNote).
+	const tokenWrite = !!token && ['/api/v1/note', '/api/v1/note/append'].includes(p0) && (token.scopes.write || []).length > 0;
+	if (token && method !== 'GET' && method !== 'HEAD' && p0 !== '/api/v1/import' && !tokenWrite) return json(res, 405, { error: 'This token is read-only' });
 	const write = method !== 'GET' && method !== 'HEAD';
 	if (write && p0 !== '/api/v1/import') {
-		if (!session) throw httpError(401, 'Sign in first');
-		checkCsrf(req, session);
-		if (!rateLimit('w:' + session.id, 60, 30)) throw httpError(429, 'Too many changes; wait a minute');
+		if (token) { if (!rateLimit('tw:' + token.id, 60, 30)) throw httpError(429, 'Too many changes; wait a minute'); }
+		else {
+			if (!session) throw httpError(401, 'Sign in first');
+			checkCsrf(req, session);
+			if (!rateLimit('w:' + session.id, 60, 30)) throw httpError(429, 'Too many changes; wait a minute');
+		}
 	}
 	const path_ = () => { const p = cleanPath(q.get('path') || ''); if (!p) throw httpError(400, 'path required'); return p; };
 	const notFound = () => json(res, 404, { error: 'Not found' });
@@ -547,6 +553,20 @@ async function api(req, res, url, ctx) {
 		const p = cleanPath(String(b.path || ''));
 		if (!p) throw httpError(400, 'path required');
 		return json(res, 200, await saveNote(p, b.content, v, { baseHash: b.baseHash, message: b.message, allowRedact: !!b.allowRedact }));
+	}
+	case 'POST /api/v1/note/append': {
+		const b = await readJson(req, 3 * 1024 * 1024);
+		const p = cleanPath(String(b.path || ''));
+		const text = String(b.text || '').trim();
+		if (!p) throw httpError(400, 'path required');
+		if (!text) throw httpError(400, 'text required');
+		const e = idx.get(p);
+		const content = e ? readVault(p).replace(/\s*$/, '') + '\n\n' + text + '\n' : (b.title ? `# ${String(b.title).replace(/[\r\n]+/g, ' ').slice(0, 200)}\n\n` : '') + text + '\n';
+		return json(res, 200, await saveNote(p, content, v, { baseHash: e?.hash, message: b.message || `${e ? 'Append to' : 'Create'} ${p}`, allowRedact: !!b.allowRedact }));
+	}
+	case 'GET /api/v1/token': {
+		if (!token) return notFound();
+		return json(res, 200, { id: token.id, name: token.name, scopes: token.scopes, canWrite: (token.scopes.write || []).length > 0, expires: token.expires || 0, site: config().siteName, version: VERSION });
 	}
 	case 'POST /api/v1/note/delete': {
 		const b = await readJson(req); const p = cleanPath(String(b.path || ''));
@@ -779,6 +799,17 @@ async function handle(req, res) {
 		const inv = auth.inviteFor(code);
 		if (!inv) return page(res, 404, 'Invite not found', '<h1>This invite link has expired or was already used</h1><p>Ask the person who sent it for a new one.</p>');
 		return page(res, 200, 'You are invited', `<h1>You're invited to ${esc(c.siteName)}</h1><p>${inv.role === 'editor' ? 'You will be able to read and edit the notes here.' : 'You will be able to read the notes that are shared with the team.'}</p><p>Sign in with your Retesseo account (or make one) and approve <strong>${esc(c.siteName)}</strong> at <strong>${esc(c.baseUrl)}</strong>. It only gets your name, username and email, never your password.</p><p><a class="btn primary" href="/auth/login?invite=${encodeURIComponent(code)}">Sign in with Retesseo</a></p><p class="help">The link works once and ends ${esc(new Date(inv.expires).toLocaleDateString('en-GB'))}.</p>`);
+	}
+
+	// One-time token pickup (admin.mjs token create --pickup): no sign-in, the code is the credential.
+	if (p === '/api/v1/pickup' && req.method === 'POST') {
+		baseHeaders(res);
+		if (!rateLimit('pickup:' + ip, 10, 5)) return json(res, 429, { error: 'Too many tries' });
+		let b = {}; try { b = await readJson(req, 4096); } catch { /* bad body */ }
+		const t = auth.redeemPickup(b.code);
+		if (!t) return json(res, 404, { error: 'Unknown, used or expired pickup code' });
+		console.log('token picked up');
+		return json(res, 200, { token: t });
 	}
 
 	const ctx = auth.viewerFor(req);

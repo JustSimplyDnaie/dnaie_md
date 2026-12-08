@@ -11,7 +11,7 @@ Code by [JustSimplyDnaie](https://dnaie.com). Download page: <https://md.dnaie.c
 * **Every save kept** (optional): git history in the folder, with diffs and one-click restore.
 * **Share on your terms.** Invite other Retesseo accounts as editors or readers. Per-note and per-folder
   visibility, and a `Personal` folder only you can see.
-* **For AI too.** Read-only API tokens, a JSON API and `/llms.txt`, so assistants can read the notes you allow.
+* **For AI too.** An MCP server for Claude and other agents, scoped API tokens (read, and write only where you allow), a JSON API and `/llms.txt`. See [docs/MCP.md](docs/MCP.md).
 * **Private by design.** Nothing leaves your machine except sign-in (see [PRIVACY.md](PRIVACY.md)).
 
 ## Install
@@ -44,6 +44,7 @@ in their Retesseo account. Details: [docs/SIGN-IN.md](docs/SIGN-IN.md).
 | `src/lib/` | settings, sign-in, access rules, index (SQLite FTS5 via `node:sqlite`), markdown, git history, setup, updates |
 | `src/public/` | the web app (no build step, no third-party front-end code) |
 | `src/admin.mjs` | command-line admin: API tokens, sessions, reindex |
+| `src/mcp/server.mjs` | MCP server for AI agents (stdio, no dependencies) |
 | `dist/` | launcher, installer, start scripts, Docker files used to build releases |
 | `docs/` | install guide and sign-in design |
 

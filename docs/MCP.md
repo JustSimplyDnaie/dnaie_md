@@ -1,0 +1,54 @@
+# Connecting AI agents (MCP)
+
+dnaie Notes ships an [MCP](https://modelcontextprotocol.io) server, `src/mcp/server.mjs` (in a download:
+`app/<version>/mcp/server.mjs`, or fetch it alone from <https://md.dnaie.com/get/mcp/server.mjs>). It is one
+file with no dependencies (Node.js 18+) and talks to your install over its API with an agent token.
+
+## 1. Make a token
+
+In **Settings → Agent tokens** (owner/editors), or on the server:
+
+```sh
+node admin.mjs token create --name "My assistant" --read Team --write Team --days 365 --out ~/.config/dnaie-notes/token
+```
+
+| Option | Meaning |
+|---|---|
+| `--read A,B` | folders it may read (leave out = everything outside Personal folders; `--read ""` = nothing) |
+| `--personal Personal` or `Personal/Sub` | a Personal folder (or one part of it) it may also read; only the owner's own |
+| `--write A,B` | folders where it may create, edit and append notes (never outside what it can read) |
+| `--days N` | expiry |
+| `--pickup H` | instead of the token, write a one-time pickup code (valid H hours, at most 48) to the file |
+
+A pickup code is redeemed once with `POST /api/v1/pickup {"code":"pk_…"}`, which returns the token. Use it to
+hand a token to an agent on another machine without pasting the token into a chat.
+
+Tokens are stored only as hashes. Locked items and read-only folders are never writable. Notes with
+secret-looking text are refused unless the agent asks for them to be redacted.
+
+## 2. Add it to your agent
+
+Claude Code:
+
+```sh
+claude mcp add --scope user dnaie-notes \
+  -e NOTES_URL=https://notes.example.com -e NOTES_TOKEN_FILE=$HOME/.config/dnaie-notes/token \
+  -- node /path/to/mcp/server.mjs
+```
+
+Claude Desktop and other clients: run `node /path/to/mcp/server.mjs` as a stdio server with the same two
+environment variables. Keep the token file readable only by you (`chmod 600`, or on Windows
+`icacls <file> /inheritance:r /grant:r %USERNAME%:R`).
+
+## Tools
+
+| Tool | What it does |
+|---|---|
+| `search` | full-text search with snippets |
+| `get` | one note: markdown, tags, backlinks, hash |
+| `list`, `recent`, `backlinks` | browse |
+| `about` | what this token can read and write |
+| `write` | create or replace a note (only with a write scope; pass `base_hash` from `get` when editing) |
+| `append` | add text to the end of a note, creating it if needed (only with a write scope) |
+
+Every write is a normal save: it shows in the note's history with the token's name as the author.
