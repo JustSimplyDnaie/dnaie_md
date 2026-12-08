@@ -22,8 +22,9 @@ How Retesseo handles account data is described in Retesseo's privacy policy:
 
 **Update checks.** If you leave them on, the install downloads a small file
 (`https://md.dnaie.com/get/latest.json`) about once a day to see whether a new version exists. Like any web
-request it reaches the server with your IP address; nothing about you or your notes is sent, and the
-download page keeps no logs of its own beyond the hosting provider's (Cloudflare) standard security logs.
+request it reaches the server with your IP address; nothing about you or your notes is sent, and that server
+keeps no logs of its own beyond the hosting provider's (Cloudflare) standard security logs. The download page,
+<https://dnaie.com/notes/>, is part of dnaie.com and covered by its privacy policy.
 You can turn the checks off in setup or with `"updates": { "check": false }` in `data/config.json`.
 
 **Cookies.** The app uses only its own cookies: one to keep you signed in, a short-lived one during

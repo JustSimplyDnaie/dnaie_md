@@ -1,6 +1,7 @@
 #!/bin/sh
 # dnaie Notes installer for Linux and macOS. Code by JustSimplyDnaie (https://dnaie.com).
 # SPDX-License-Identifier: Apache-2.0
+# Download page and guide: https://dnaie.com/notes/
 #
 #   curl -fsSL https://md.dnaie.com/get/install.sh | sh
 #   sh install.sh [--port 8137] [--dir ~/.dnaie-notes] [--no-service]
@@ -42,7 +43,7 @@ ok_node() { "$1" -e 'const [a,b]=process.versions.node.split(".").map(Number);pr
 if [ -x "$ROOT/node/bin/node" ] && ok_node "$ROOT/node/bin/node"; then NODE="$ROOT/node/bin/node"
 elif command -v node >/dev/null 2>&1 && ok_node "$(command -v node)"; then NODE="$(command -v node)"
 else
-	case "$(uname -s)" in Linux) os=linux ;; Darwin) os=darwin ;; *) fail "unsupported system $(uname -s); see https://md.dnaie.com/get/" ;; esac
+	case "$(uname -s)" in Linux) os=linux ;; Darwin) os=darwin ;; *) fail "unsupported system $(uname -s); see https://dnaie.com/notes/" ;; esac
 	case "$(uname -m)" in x86_64|amd64) arch=x64 ;; aarch64|arm64) arch=arm64 ;; *) fail "unsupported CPU $(uname -m)" ;; esac
 	say "Downloading Node.js 24 LTS for $os-$arch from nodejs.org…"
 	base="https://nodejs.org/dist/latest-v24.x"

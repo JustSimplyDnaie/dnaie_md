@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const VERSION = '2026.12.6';
+export const VERSION = '2026.12.7';
 export const HOME = os.homedir();
 // NOTES_ROOT is set by app/launcher.mjs (the downloadable layout keeps data next to the app).
 export const ROOT = process.env.NOTES_ROOT || '';
@@ -61,6 +61,8 @@ export const DEFAULTS = {
 	trustProxy: false,
 	// Public static folders served as they are, e.g. { "/get": "/path/to/folder" } (indexable).
 	mounts: {},
+	// Permanent (301) redirects for exact paths, e.g. { "/get/": "https://example.com/notes/" }.
+	redirects: {},
 	// Extra redaction patterns: [["name", "regex source"], ...].
 	redactPatterns: [],
 	session: { absoluteDays: 30, idleDays: 7 },

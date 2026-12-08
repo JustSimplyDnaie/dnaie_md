@@ -702,6 +702,12 @@ async function handle(req, res) {
 
 	if (p === '/healthz') return req.headers['cf-connecting-ip'] ? send(res, 404, 'Not found') : send(res, 200, 'ok');
 	if (p.startsWith('/static/')) return serveStatic(req, res, p.slice(8));
+	const moved = (c.redirects || {})[p];
+	if (typeof moved === 'string' && /^(https:\/\/|\/)/.test(moved) && (req.method === 'GET' || req.method === 'HEAD')) {
+		baseHeaders(res, { indexable: true });
+		res.writeHead(301, { Location: moved, 'Cache-Control': 'public, max-age=3600', 'Content-Length': 0 });
+		return res.end();
+	}
 	for (const [prefix, dir] of Object.entries(c.mounts || {})) {
 		if (p === prefix || p.startsWith(prefix + '/')) return serveMount(req, res, prefix, dir, p.slice(prefix.length));
 	}

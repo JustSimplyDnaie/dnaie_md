@@ -26,7 +26,7 @@ Lost the link? `~/.dnaie-notes/start.sh setup-link`.
 
 1. Install **Node.js 24 LTS** from <https://nodejs.org> (the default options are fine). For history, also
    install **Git for Windows** from <https://git-scm.com>.
-2. Download `dnaie-notes-<version>.zip` from <https://md.dnaie.com/get/> and extract it, for example to
+2. Download `dnaie-notes-<version>.zip` from <https://dnaie.com/notes/> and extract it, for example to
    `C:\Users\<you>\dnaie-notes`.
 3. Double-click **start.cmd**. A window opens and prints the setup link; open it in your browser and follow
    the four steps. Keep the window open while you use dnaie Notes (or minimise it).

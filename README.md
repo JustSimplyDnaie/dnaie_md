@@ -2,7 +2,7 @@
 
 A self-hosted markdown knowledge base for people and AI. Point it at any folder of markdown files (an
 existing Obsidian vault works as it is), open it in your browser, and sign in with a **Retesseo account**.
-Code by [JustSimplyDnaie](https://dnaie.com). Download page: <https://md.dnaie.com/get/>.
+Code by [JustSimplyDnaie](https://dnaie.com). Download page: <https://dnaie.com/notes/>.
 
 * **Your folder, your files.** Notes are plain `.md` files. Edit them here or in any other editor; changes
   made outside are picked up straight away.
