@@ -563,3 +563,50 @@ details.imgs summary { cursor: pointer; font-weight: 600; }
 	.base-tab { min-height: 44px; }
 	.base-count { margin-left: 0; }
 }
+/* JSON Canvas board (2026.12.16) */
+:root { --cv-1: #d93a3a; --cv-2: #e07b1a; --cv-3: #c9a30a; --cv-4: #2f9e44; --cv-5: #1798a8; --cv-6: #8b45c9; }
+.cv-wrap { position: relative; margin: 12px 0; }
+.cv-tools { position: absolute; z-index: 2; top: 8px; right: 8px; display: flex; gap: 6px; }
+.cv-view { position: relative; overflow: hidden; height: min(72vh, 720px); border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface-2); touch-action: none; cursor: grab; }
+.cv-view:active { cursor: grabbing; }
+.cv-stage { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+.cv-edges { position: absolute; left: 0; top: 0; overflow: visible; pointer-events: none; }
+.cv-edge { fill: none; stroke: var(--dim); stroke-width: 2; }
+.cv-arrow { fill: var(--dim); }
+.cv-elabel { fill: var(--text-2); font-size: 13px; paint-order: stroke; stroke: var(--surface-2); stroke-width: 4px; }
+.cv-node { position: absolute; box-sizing: border-box; border: 2px solid var(--line-2); border-radius: 10px; background: var(--surface); overflow: auto; padding: 8px 12px; font-size: 14px; }
+.cv-colored { border-color: var(--cv-c); }
+.cv-group { background: transparent; border-style: dashed; overflow: visible; padding: 0; }
+.cv-group.cv-colored { background: color-mix(in srgb, var(--cv-c) 8%, transparent); }
+.cv-label { position: absolute; top: -26px; left: 0; font-weight: 650; color: var(--text-2); white-space: nowrap; }
+.cv-node img { width: 100%; height: 100%; object-fit: contain; display: block; }
+.cv-body { font-size: 14px; } .cv-body > :first-child { margin-top: 0; }
+.cv-link { overflow-wrap: anywhere; }
+.cv-empty { padding: 20px; }
+.canvas-card { display: inline-flex; gap: 10px; align-items: center; padding: 10px 14px; border: 1px solid var(--line); border-radius: var(--radius); text-decoration: none; color: var(--text); background: var(--surface); }
+.canvas-card small { display: block; color: var(--dim); }
+@media (max-width: 600px) { .cv-view { height: 64vh; } .cv-tools .btn { min-width: 44px; min-height: 44px; } }
+/* Mermaid (2026.12.16) */
+.mm-frame { position: absolute; width: 1px; height: 1px; left: -9999px; top: 0; border: 0; opacity: 0; pointer-events: none; }
+.mermaid-block { margin: 1em 0; overflow-x: auto; }
+.mermaid-img { display: block; max-width: 100%; height: auto; margin: 0 auto; }
+.mermaid-block.drawn .mermaid-src { display: none; }
+.mermaid-err { font-size: 13px; overflow-wrap: anywhere; }
+/* Desktop PDF viewer (2026.12.17) */
+.pdf-embed.inline { display: grid; gap: 6px; }
+.pdf-frame { width: 100%; height: 640px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface-2); }
+.pdf-embed.inline .pdf-card { justify-self: start; }
+.fmt.recording { color: var(--danger); border-color: var(--danger); }
+/* Clipper (2026.12.18) */
+.clip-form { display: grid; gap: 12px; max-width: 640px; }
+.clip-form label { display: grid; gap: 4px; font-weight: 550; color: var(--text-2); }
+.clip-form input:not([type=checkbox]), .clip-form textarea { font: inherit; padding: 8px 10px; border: 1px solid var(--line-2); border-radius: 8px; background: var(--surface); color: var(--text); min-height: 44px; box-sizing: border-box; width: 100%; }
+.clip-form label.radio { display: flex; align-items: center; gap: 8px; font-weight: 400; min-height: 44px; }
+.help-box { margin-top: 18px; max-width: 640px; } .help-box summary { cursor: pointer; min-height: 44px; display: flex; align-items: center; }
+
+/* Live Preview editor (2026.12.18); the editor itself is styled in editor-cm.css (inside its shadow root) */
+.cm-source-hidden { display: none !important; }
+.cm-host { min-height: 60vh; border: 1px solid var(--line-2); border-radius: var(--radius); background: var(--surface); }
+.cm-host:focus-within { outline: 2px solid var(--accent); outline-offset: -1px; }
+.editor.live .ed-panes { grid-template-columns: minmax(0, 1fr); }
+.editor.live .ed-preview, .editor.live #edPrev { display: none; }

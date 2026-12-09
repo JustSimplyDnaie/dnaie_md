@@ -74,8 +74,13 @@ Uninstall: `systemctl --user disable --now dnaie-notes` (Linux) or
 ## Security headers
 
 Every page is sent with a strict Content-Security-Policy: `default-src 'none'; script-src 'self'; style-src 'self';
-img-src 'self' data:; media-src 'self'; font-src 'self'; connect-src 'self'; manifest-src 'self'; form-action 'self';
-frame-ancestors 'none'; base-uri 'none'`. Notes never run scripts or carry inline styles: raw HTML in a note is shown
-as text, and maths is rendered on the server to MathML with no style attributes. `media-src 'self'` (added in
-2026.12.10) lets audio and video attachments play (`![[clip.m4a]]`); PDFs open as their own page, so there is no
-`frame-src`. Attachments are served only to people who may read the folder they are in.
+img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self'; frame-src 'self'; manifest-src 'self';
+form-action 'self'; frame-ancestors 'none'; base-uri 'none'`. Notes never run scripts or carry inline styles: raw HTML in a
+note is shown as text, and maths is rendered on the server to MathML with no style attributes. `media-src 'self'` (2026.12.10)
+lets audio and video attachments play. 2026.12.16 added `img-src blob:` and `frame-src 'self'` for Mermaid diagrams: Mermaid
+runs in a sandboxed frame (`/static/frames/mermaid.html`, opaque origin, no cookies, its own policy allowing the inline
+styles Mermaid writes) and the finished SVG is shown as an image, so nothing from it runs in the app. 2026.12.17: PDF attachments
+may be framed by our own pages only (`frame-ancestors 'self'` on `/file/*.pdf`) for the desktop viewer; the
+Permissions-Policy allows the microphone for this site only (`microphone=(self)`) for the editor's audio recorder; the
+Live Preview editor (vendored CodeMirror 6) runs in a shadow root so its styles go through CSSOM, not inline styles.
+The clipper fetches pages only over https from public addresses (checked after DNS), with size, time and redirect limits. Attachments are served only to people who may read the folder they are in.

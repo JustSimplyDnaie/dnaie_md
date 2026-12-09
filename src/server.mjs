@@ -14,6 +14,7 @@ import * as A from './lib/access.mjs';
 import * as auth from './lib/auth.mjs';
 import * as PR from './lib/props.mjs';
 import * as BA from './lib/bases.mjs';
+import * as CL from './lib/clip.mjs';
 import { renderMarkdown, renderPlain, splitFrontMatter, renderBody, anchorFor, extractSection, wordCount, taskLines, stripComments, codeMask, fmAliases, WIKI_RE } from './lib/markdown.mjs';
 import { redact, isMarkdown } from './lib/rules.mjs';
 import { send, json, redirect, readJson, readBody, readRaw, cleanPath, vaultFile, esc, clientIp, rateLimit, httpError, sha256, cookies, slugify, cookie, isLoopback, rand } from './lib/util.mjs';
@@ -40,8 +41,9 @@ const UI_VERSION = `${VERSION}+${BUILD}`;
 const csp = () => {
 	const c = config();
 	const hub = authMode() === 'oidc' && c.oidc.issuer ? ' ' + new URL(c.oidc.issuer).origin : '';
-	// media-src 'self': audio and video attachments (![[a.m4a]]); PDFs open as their own page, so no frame-src.
-	return ["default-src 'none'", "script-src 'self'", "style-src 'self'", "img-src 'self' data:", "media-src 'self'", "font-src 'self'", "connect-src 'self'",
+	// media-src 'self': audio and video attachments. img-src blob: Mermaid diagrams (SVG made in a sandboxed frame, shown
+	// as an image). frame-src 'self': that frame and the desktop PDF viewer (only our own pages may frame us back).
+	return ["default-src 'none'", "script-src 'self'", "style-src 'self'", "img-src 'self' data: blob:", "media-src 'self' blob:", "font-src 'self'", "connect-src 'self'", "frame-src 'self'",
 		"manifest-src 'self'", `form-action 'self'${hub}`, "frame-ancestors 'none'", "base-uri 'none'"].join('; ');
 };
 function baseHeaders(res, { indexable = false } = {}) {
@@ -52,7 +54,7 @@ function baseHeaders(res, { indexable = false } = {}) {
 	res.setHeader('X-Frame-Options', 'DENY');
 	res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
 	res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
-	res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=()');
+	res.setHeader('Permissions-Policy', 'camera=(), microphone=(self), geolocation=(), payment=(), usb=()'); // microphone: the editor's audio recorder (2026.12.17)
 	if (!indexable) res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive');
 }
 
@@ -172,14 +174,50 @@ function baseCsv(out) {
 	return lines.join('\r\n') + '\r\n';
 }
 
+// ---- JSON Canvas 1.0 (.canvas), read-only board. Text nodes are rendered with the viewer's links; file nodes show the
+// note or image only when the viewer may read it (otherwise exactly like a missing file); link nodes are https cards. ----
+const CANVAS_COLOR = (c) => (/^[1-6]$/.test(String(c ?? '')) ? String(c) : /^#[0-9a-f]{3}([0-9a-f]{3})?$/i.test(String(c ?? '')) ? String(c).toLowerCase() : '');
+function canvasModel(text, p, v) {
+	let j; try { j = JSON.parse(text || '{}'); } catch { return { error: 'This canvas file is not valid JSON' }; }
+	const num = (x, d = 0) => (Number.isFinite(Number(x)) ? Math.max(-1e6, Math.min(1e6, Math.round(Number(x)))) : d);
+	const nodes = [], ids = new Set();
+	for (const n of (Array.isArray(j.nodes) ? j.nodes : []).slice(0, 2000)) {
+		if (!n || typeof n !== 'object' || typeof n.id !== 'string' || ids.has(n.id)) continue;
+		ids.add(n.id);
+		const o = { id: n.id.slice(0, 80), type: ['text', 'file', 'link', 'group'].includes(n.type) ? n.type : 'text', x: num(n.x), y: num(n.y), w: Math.max(20, num(n.width, 250)), h: Math.max(20, num(n.height, 60)), color: CANVAS_COLOR(n.color) };
+		if (o.type === 'text') o.html = renderBody(stripComments(String(n.text || '')).slice(0, 100000), { ...linkEnv(v, p), embedStack: [p] }).html;
+		else if (o.type === 'group') { o.label = String(n.label || '').slice(0, 200); }
+		else if (o.type === 'link') { const u = String(n.url || ''); o.url = /^https:\/\/[^\s"'<>]+$/i.test(u) ? u : ''; o.label = u.slice(0, 300); }
+		else {
+			const f = String(n.file || ''), sub = typeof n.subpath === 'string' && n.subpath.startsWith('#') ? n.subpath.slice(1) : '';
+			const im = idx.resolveImage(f, p, true, undefined, keepFile(v));
+			if (im && attachmentLevel(im, v) >= A.READ) o.img = '/file/' + encPath(im);
+			else {
+				const html = embedNote(v, f, sub, { fromPath: p, embedStack: [p], softBreaks: softBreaksFor(v) });
+				if (html) o.html = html; else o.missing = f.split('/').pop().slice(0, 120);
+			}
+		}
+		nodes.push(o);
+	}
+	const SIDES = ['top', 'right', 'bottom', 'left'];
+	const edges = (Array.isArray(j.edges) ? j.edges : []).slice(0, 4000).filter((e) => e && ids.has(e.fromNode) && ids.has(e.toNode)).map((e) => ({
+		from: String(e.fromNode).slice(0, 80), to: String(e.toNode).slice(0, 80), fromSide: SIDES.includes(e.fromSide) ? e.fromSide : '', toSide: SIDES.includes(e.toSide) ? e.toSide : '',
+		fromEnd: e.fromEnd === 'arrow' ? 'arrow' : 'none', toEnd: e.toEnd === 'none' ? 'none' : 'arrow', color: CANVAS_COLOR(e.color), label: String(e.label || '').slice(0, 200) }));
+	return { nodes, edges };
+}
+
 // ![[Note]], ![[Note#Heading]], ![[Note#^block]]: rendered here, at most 3 deep, with a loop guard. Every embedded
 // note goes through A.level: title-only notes show their title, hidden ones a stub (or nothing), never their text.
 function embedNote(v, target, heading, envIn) {
 	const p = idx.resolveWiki(target, envIn.fromPath, keepNote(v));
 	if (!p) return null;
 	const e = idx.get(p);
-	if (!e || !['note', 'text', 'base'].includes(e.kind)) return null;
+	if (!e || !['note', 'text', 'base', 'canvas'].includes(e.kind)) return null;
 	const L = A.level(e, v);
+	if (e.kind === 'canvas') {
+		if (L < A.READ) return looksMissing(p) ? null : '';
+		return `<a class="canvas-card" href="/n/${esc(encPath(p))}" data-path="${esc(p)}"><span class="pdf-ic" aria-hidden="true">${'\u25A6'}</span><span><b>${esc(e.title)}</b><small>Canvas · Open the board</small></span></a>`;
+	}
 	if (e.kind === 'base') {
 		if (L < A.READ) return looksMissing(p) ? null : '';
 		let text; try { text = readVault(p); } catch { return null; }
@@ -212,7 +250,9 @@ function mediaEmbed(v, target, heading, fromPath) {
 	if (AUDIO.test(p)) return `<audio class="vault-media" controls preload="metadata" src="${src}" aria-label="${name}"></audio>`;
 	if (VIDEO.test(p)) return `<video class="vault-media" controls preload="metadata" playsinline src="${src}" aria-label="${name}"></video>`;
 	const page = /(?:^|&)page=(\d{1,5})/.exec(String(heading || ''))?.[1];
-	return `<a class="pdf-card" href="${src}${page ? '#page=' + page : ''}" target="_blank" rel="noopener"><span class="pdf-ic" aria-hidden="true">PDF</span><span><b>${name}</b><small>${page ? 'Page ' + page + ' · ' : ''}Open PDF</small></span></a>`;
+	const height = /(?:^|&)height=(\d{2,4})/.exec(String(heading || ''))?.[1];
+	// Desktop browsers show it inline (the page swaps the card for a same-origin frame); phones keep the card.
+	return `<div class="pdf-embed" data-src="${src}${page ? '#page=' + page : ''}"${height ? ` data-height="${Math.min(2000, Number(height))}"` : ''}><a class="pdf-card" href="${src}${page ? '#page=' + page : ''}" target="_blank" rel="noopener"><span class="pdf-ic" aria-hidden="true">PDF</span><span><b>${name}</b><small>${page ? 'Page ' + page + ' · ' : ''}Open PDF</small></span></a></div>`;
 }
 
 function linkEnv(v, fromPath) {
@@ -689,6 +729,7 @@ function noteJson(p, v, opts = {}) {
 	if (L === A.TITLE || e.kind === 'locked' || e.kind === 'file') return base;
 	const text = readVault(p);
 	const out = { ...base, hash: e.hash, markdown: text, visibility: A.zoneOf(p) ? 'personal' : A.visibilityOf(e), readOnly: A.isReadOnlyArea(p) };
+	if (e.kind === 'canvas') { if (render) out.canvas = canvasModel(text, p, v); return out; }
 	if (e.kind === 'base') { if (render) { const r = baseRun(text, v, { view: opts.view || '', basePath: p }); out.html = baseHtml(r, v, { path: p }); out.views = r.views; out.view = r.view?.name; } return out; }
 	if (render) {
 		if (e.kind === 'note') {
@@ -859,7 +900,7 @@ function page(res, status, title, bodyHtml) {
 	send(res, status, html, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store, no-transform' });
 }
 
-const STATIC_TYPES = { '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.woff2': 'font/woff2', '.webmanifest': 'application/manifest+json', '.png': 'image/png', '.txt': 'text/plain; charset=utf-8' };
+const STATIC_TYPES = { '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.woff2': 'font/woff2', '.webmanifest': 'application/manifest+json', '.png': 'image/png', '.txt': 'text/plain; charset=utf-8' };
 function serveStatic(req, res, rel) {
 	const p = cleanPath(rel);
 	if (!p || p === 'shell.html') return send(res, 404, 'Not found');
@@ -867,10 +908,19 @@ function serveStatic(req, res, rel) {
 	if (!f.startsWith(PUBLIC_DIR + path.sep) || !fs.existsSync(f) || !fs.statSync(f).isFile()) return send(res, 404, 'Not found');
 	baseHeaders(res);
 	const ct = STATIC_TYPES[path.extname(f)] || 'application/octet-stream';
+	if (p.startsWith('frames/') || p.startsWith('vendor/mermaid@')) {
+		// The Mermaid frame: our page frames it sandboxed (opaque origin), so it and its scripts are loaded cross-origin.
+		res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+		if (p.endsWith('.html')) {
+			res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'");
+			res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+			return send(res, 200, fs.readFileSync(f), { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'public, max-age=300' });
+		}
+	}
 	send(res, 200, fs.readFileSync(f), { 'Content-Type': ct, 'Cache-Control': 'public, max-age=31536000, immutable' });
 }
 
-const APP_ROUTES = /^\/(?:$|n\/|f\/|search$|tags(?:\/|$)|graph$|recent$|settings$|edit\/|new$|history\/|random$|today$|daily\/)/;
+const APP_ROUTES = /^\/(?:$|n\/|f\/|search$|tags(?:\/|$)|graph$|recent$|settings$|edit\/|new$|history\/|random$|today$|daily\/|clip$)/;
 
 // ---- Public static folders (config mounts), e.g. a download page ----
 const MOUNT_TYPES = { ...STATIC_TYPES, '.html': 'text/html; charset=utf-8', '.json': 'application/json; charset=utf-8', '.sh': 'text/plain; charset=utf-8', '.ps1': 'text/plain; charset=utf-8',
@@ -913,7 +963,12 @@ function serveVaultImage(req, res, v, rel) {
 	baseHeaders(res);
 	const type = IMG_TYPES[path.extname(f).toLowerCase()] || 'application/octet-stream';
 	const h = { 'Content-Type': type, 'Cache-Control': 'private, max-age=300', 'Accept-Ranges': 'bytes' };
-	if (type === 'application/pdf') h['Content-Disposition'] = `inline; filename="${p.split('/').pop().replace(/[^\w. -]/g, '_')}"`;
+	if (type === 'application/pdf') {
+		h['Content-Disposition'] = `inline; filename="${p.split('/').pop().replace(/[^\w. -]/g, '_')}"`;
+		// Our own pages may show it in a frame (desktop PDF viewer); nobody else may.
+		res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'self'");
+		res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+	}
 	const m = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range || ''));
 	if (m && (m[1] || m[2])) {
 		let start = m[1] ? Number(m[1]) : Math.max(0, st.size - Number(m[2]));
@@ -969,7 +1024,7 @@ async function api(req, res, url, ctx) {
 		const lim = A.restricted(v) ? 0 : quota.limit();
 		return json(res, 200, { kind: v.kind, uid: v.uid, name: v.name || '', editor: v.editor, team: v.team, csrf: session?.csrf, version: VERSION, personalRoots: ownZones(v.uid), owner: !!v.owner || v.kind === 'local',
 			mode, hosted: mode === 'hosted', workspace: WORKSPACE, people: (mode === 'local' || oidc) && !!v.owner, quota: lim, used: lim ? quota.usage() : 0, restricted: A.restricted(v), readOnlyRules: A.readOnlyRuleFolders(v),
-			exposed: mode === 'none' && (!!(req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for']) || (!isLoopback(req) && INSTALL !== 'docker')), uploads: true, export: !!session && v.editor,
+			exposed: mode === 'none' && (!!(req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for']) || (!isLoopback(req) && INSTALL !== 'docker')), uploads: true, export: !!session && v.editor, editorMode: v.uid ? A.getPrefs(v.uid).editor || '' : '',
 			publicEnabled: !!c.public.enabled, issuer: oidc ? c.oidc.issuer : '', siteName: c.siteName, description: c.description, history: gitv.enabled(), hubSync: oidc && !!c.hubSync && !auth.isPublicClient(),
 			hubLogout: oidc && !auth.isPublicClient(), cookieDomain: c.themeCookieDomain || '', appsUrl: oidc && auth.isPublicClient() ? `${c.oidc.issuer}/wp-login.php?action=dnaie_account&tab=apps` : '', readOnlyFolders: c.readOnlyFolders || [] });
 	}
@@ -1296,6 +1351,49 @@ async function api(req, res, url, ctx) {
 		return json(res, 200, { path: p, views: out.views, view: out.view, columns: out.columns, total: out.total, limited: !!out.limited, errors: out.errors, unsupportedView: out.unsupportedView,
 			rows: out.rows.map((r) => ({ path: r.path, title: r.title, cells: r.cells.map(txt) })), groupBy: out.groupBy, groups: out.groups ? out.groups.map((g) => ({ label: g.label, paths: g.rows.map((r) => r.path) })) : undefined,
 			summaries: out.summaries ? out.summaries.map((x) => (x ? { label: x.label, value: x.unsupported ? null : BA.toText(x.v), unsupported: !!x.unsupported || undefined } : null)) : undefined });
+	}
+	case 'POST /api/v1/props/type': {
+		// Save a property's type for Obsidian in .obsidian/types.json (the owner only). Written when the file exists, or
+		// when the owner turned on "Save property types for Obsidian" (then it is created). Other keys are kept.
+		if (!(v.kind === 'local' || (v.owner && !A.restricted(v))) || !session) throw httpError(403, 'Only the owner can change property types for the vault');
+		const b = await readJson(req);
+		const key = String(b.key || '').trim(), type = String(b.type || '');
+		if (!key || key.length > 120 || /[\r\n]/.test(key) || !PR.PROP_TYPES.includes(type)) throw httpError(400, 'bad property or type');
+		const f = path.join(VAULT, '.obsidian', 'types.json');
+		const exists = fs.existsSync(f);
+		if (!exists && !A.getPrefs(v.uid).obsidianTypes) return json(res, 200, { written: false });
+		let j = {};
+		if (exists) { try { j = JSON.parse(fs.readFileSync(f, 'utf8')); } catch { throw httpError(422, '.obsidian/types.json is not valid JSON; fix it first'); } }
+		if (!j || typeof j !== 'object' || Array.isArray(j)) j = {};
+		if (!j.types || typeof j.types !== 'object') j.types = {};
+		if (j.types[key] === type) return json(res, 200, { written: false, same: true });
+		j.types[key] = type;
+		await quota.serial(() => { fs.mkdirSync(path.dirname(f), { recursive: true }); const tmp = f + '.tmp-' + process.pid; fs.writeFileSync(tmp, JSON.stringify(j, null, 2)); fs.renameSync(tmp, f); });
+		await gitv.commit(['.obsidian/types.json'], `Property type: ${key} = ${type}`, v);
+		return json(res, 200, { written: true });
+	}
+	case 'POST /api/v1/clip': {
+		// Save a web page (share sheet, bookmarklet or the /clip form) as a note: the title, link and selected text, and on
+		// request the page's article fetched by the server (lib/clip.mjs: https, public addresses only, size/time caps).
+		if (token || !session) throw httpError(403, 'Clipping needs a signed-in person');
+		const b = await readJson(req, 512 * 1024);
+		const url = String(b.url || '').trim().slice(0, 2000), sel = String(b.text || '').trim().slice(0, 100000);
+		if (!url && !sel) throw httpError(400, 'Nothing to clip');
+		let got = null;
+		if (b.fetch && url) {
+			if (!rateLimit('clip:' + (session.id || v.uid), 10, 10)) throw httpError(429, 'Too many clips; wait a minute');
+			try { got = await CL.clipUrl(url); } catch (e) { throw httpError(422, String(e.message || 'The page could not be clipped').slice(0, 200)); }
+		}
+		const title = String(b.title || got?.title || url || 'Clipping').replace(/[\r\n]+/g, ' ').trim().slice(0, 150) || 'Clipping';
+		const folder = cleanPath(String(b.folder || 'Inbox').replace(/^\/+|\/+$/g, '')) || 'Inbox';
+		const base = title.replace(/[\\/:*?"<>|#^[\]]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 100) || 'Clipping';
+		let p = '';
+		for (let i = 1; i < 200; i++) { p = `${folder}/${base}${i > 1 ? ' ' + i : ''}.md`; if (!idx.get(p) && !fs.existsSync(vaultFile(p) || '/nonexistent-x')) break; }
+		const d = new Date(); const day = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+		const fm = ['---', ...(url ? [`source: ${JSON.stringify(got?.url || url)}`] : []), `clipped: ${day}`, ...(got?.byline ? [`author: ${JSON.stringify(got.byline)}`] : []), 'tags: [clipping]', '---'].join('\n');
+		const body = [`# ${title}`, url ? `<${(got?.url || url).replace(/[<>\s]/g, encodeURIComponent)}>` : '', sel ? sel.split('\n').map((l) => '> ' + l).join('\n') : '', got?.markdown || ''].filter(Boolean).join('\n\n');
+		const r = await saveNote(p, fm + '\n' + body + '\n', v, { message: `Clip ${url || title}`.slice(0, 200), allowRedact: true });
+		return json(res, 200, { path: r.path, fetched: !!got, redacted: r.redacted });
 	}
 	case 'GET /api/v1/properties': {
 		// Every property name in notes the viewer can read, with its type and how many notes use it.

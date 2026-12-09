@@ -31,6 +31,8 @@ export function setPrefs(uid, p) {
 		sections: {},
 		theme: ['', 'light', 'dark'].includes(p.theme) ? p.theme : undefined,
 		lineBreaks: ['strict', 'soft'].includes(p.lineBreaks) ? p.lineBreaks : undefined,
+		obsidianTypes: p.obsidianTypes === true ? true : undefined,
+		editor: ['live', 'plain'].includes(p.editor) ? p.editor : undefined,
 		newNoteTemplate: typeof p.newNoteTemplate === 'string' && p.newNoteTemplate.length <= 200 && !p.newNoteTemplate.split('/').some((x) => x === '..' || x.startsWith('.')) ? p.newNoteTemplate : undefined,
 	};
 	for (const [k, v] of Object.entries(p.sections || {})) {

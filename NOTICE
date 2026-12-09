@@ -5,7 +5,12 @@ https://github.com/JustSimplyDnaie/dnaie_md
 
 It includes third-party software, each under its own licence:
   markdown-it (MIT), markdown-it-footnote (MIT), Temml (MIT; its stylesheet and font are in
-  public/vendor/temml@0.14.0 with their LICENSE), highlight.js (BSD-3-Clause), yaml (ISC) and their dependencies (see node_modules),
+  public/vendor/temml@0.14.0 with their LICENSE), Mermaid 12.4.1 (MIT; public/vendor/mermaid@12.4.1 with its LICENSE;
+  it bundles d3 (ISC), DOMPurify (Apache-2.0 / MPL-2.0), dagre (MIT), lodash-es (MIT), chevrotain (Apache-2.0) and others,
+  whose notices are in the bundle), CodeMirror 6 and Lezer (MIT; one bundle in public/vendor/codemirror@6.44.2 with
+  its LICENSE, built from the pinned packages in vendor-build/codemirror), @mozilla/readability (Apache-2.0), turndown (MIT,
+  with @mixmark-io/domino, BSD-2-Clause and MIT), linkedom (ISC, with htmlparser2 MIT, css-select BSD-2-Clause, cssomnom
+  Apache-2.0, uhyphen ISC, html-escaper MIT), highlight.js (BSD-3-Clause), yaml (ISC) and their dependencies (see node_modules),
   the Recursive font (SIL Open Font License 1.1, see public/fonts/LICENSE.txt).
 
 The dnaie and dnaie_md names and the dnaie_md logo (src/lib/brand.mjs, src/public/md-favicon.svg,

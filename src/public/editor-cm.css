@@ -1,0 +1,19 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Styles for the Live Preview editor, loaded inside its shadow root (colours come from the page's variables). */
+.cm-mount, .cm-editor { min-height: 60vh; }
+.cm-editor { font: 16px/1.65 var(--font); color: var(--text); background: transparent; }
+.cm-editor.cm-focused { outline: none; }
+.cm-content { padding: 14px 16px; caret-color: var(--text); }
+.cm-cursor { border-left-color: var(--text) !important; }
+.cm-selectionBackground, .cm-focused .cm-selectionBackground { background: color-mix(in srgb, var(--accent) 28%, transparent) !important; }
+.cm-h1 { font-size: 1.7em; } .cm-h2 { font-size: 1.4em; } .cm-h3 { font-size: 1.2em; } .cm-h4, .cm-h5, .cm-h6 { font-size: 1.05em; }
+.cm-h { font-weight: 700; }
+.cm-codeline { font-family: var(--mono); font-size: 14px; background: var(--code-bg); }
+.cm-quote { border-left: 3px solid var(--line-2); padding-left: 10px; color: var(--text-2); }
+.cm-task { width: 18px; height: 18px; margin: 0 4px 0 0; vertical-align: -3px; cursor: pointer; accent-color: var(--primary); }
+.cm-tooltip { background: var(--surface); border: 1px solid var(--line-2); color: var(--text); border-radius: 8px; font: 14px var(--font); }
+.cm-tooltip-autocomplete ul li[aria-selected] { background: var(--primary) !important; color: var(--on-primary) !important; }
+.cm-completionDetail { color: var(--dim); margin-left: 8px; font-style: normal; }
+.cm-searchMatch { background: var(--mark); }
+@media (max-width: 600px) { .cm-task { width: 24px; height: 24px; } .cm-editor { font-size: 16px; } }
+.cm-scroller { font-family: var(--font) !important; line-height: 1.65; }

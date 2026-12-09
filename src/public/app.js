@@ -228,6 +228,7 @@ const routes = [
 	[/^\/random$/, viewRandom],
 	[/^\/today$/, () => viewDaily('')],
 	[/^\/daily\/(\d{4}-\d{2}-\d{2})$/, (m) => viewDaily(m[1])],
+	[/^\/clip$/, () => viewClip()],
 ];
 function decodePath(s) { return s.split('/').map((x) => { try { return decodeURIComponent(x); } catch { return x; } }).join('/'); }
 let leaveGuard = null;
@@ -342,6 +343,75 @@ function propControl(r) {
 	return `<input class="pr-in" type="text" value="${esc(v ?? '')}" aria-label="${k}">`;
 }
 
+// JSON Canvas board: nodes positioned with CSSOM (the CSP blocks style attributes), edges as SVG paths, pan and zoom.
+function canvasBoard(host, cv) {
+	if (cv.error) { host.innerHTML = `<p class="err">${esc(cv.error)}</p>`; return; }
+	const PAD = 40, nodes = cv.nodes || [];
+	host.innerHTML = `<div class="cv-wrap"><div class="cv-tools"><button class="btn small" data-z="fit">Fit</button><button class="btn small" data-z="in" aria-label="Zoom in">+</button><button class="btn small" data-z="out" aria-label="Zoom out">&minus;</button></div><div class="cv-view" tabindex="0" aria-label="Canvas board"><div class="cv-stage"></div></div></div>`;
+	const view = $('.cv-view', host), stage = $('.cv-stage', host);
+	if (!nodes.length) { stage.innerHTML = '<p class="muted cv-empty">This canvas is empty.</p>'; return; }
+	const minX = Math.min(...nodes.map((n) => n.x)), minY = Math.min(...nodes.map((n) => n.y));
+	const W = Math.max(...nodes.map((n) => n.x + n.w)) - minX + PAD * 2, H = Math.max(...nodes.map((n) => n.y + n.h)) - minY + PAD * 2;
+	stage.style.width = W + 'px'; stage.style.height = H + 'px';
+	const col = (c) => (!c ? '' : /^[1-6]$/.test(c) ? `var(--cv-${c})` : c);
+	const NS = 'http://www.w3.org/2000/svg';
+	const svg = document.createElementNS(NS, 'svg'); svg.setAttribute('class', 'cv-edges'); svg.setAttribute('width', W); svg.setAttribute('height', H); svg.setAttribute('aria-hidden', 'true');
+	stage.appendChild(svg);
+	const byId = new Map();
+	for (const n of nodes) {
+		const el = document.createElement('div');
+		el.className = `cv-node cv-${n.type}${n.color ? ' cv-colored' : ''}`; el.dataset.id = n.id;
+		el.style.left = (n.x - minX + PAD) + 'px'; el.style.top = (n.y - minY + PAD) + 'px'; el.style.width = n.w + 'px'; el.style.height = n.h + 'px';
+		if (n.color) el.style.setProperty('--cv-c', col(n.color));
+		if (n.type === 'group') el.innerHTML = n.label ? `<span class="cv-label">${esc(n.label)}</span>` : '';
+		else if (n.type === 'link') el.innerHTML = n.url ? `<a class="cv-link" href="${esc(n.url)}" target="_blank" rel="noopener noreferrer">${esc(n.label)}</a>` : `<span class="muted">${esc(n.label)}</span>`;
+		else if (n.img) el.innerHTML = `<img src="${esc(n.img)}" alt="" loading="lazy">`;
+		else if (n.missing !== undefined) el.innerHTML = `<p class="muted cv-missing">File not found: ${esc(n.missing)}</p>`;
+		else el.innerHTML = `<div class="prose cv-body">${n.html || ''}</div>`;
+		stage.appendChild(el); byId.set(n.id, { n, x: n.x - minX + PAD, y: n.y - minY + PAD });
+	}
+	// Edges: from the given side (or the facing one), a curve, arrow ends as markers.
+	const defs = document.createElementNS(NS, 'defs');
+	const marker = (id, c) => { const m = document.createElementNS(NS, 'marker'); m.setAttribute('id', id); m.setAttribute('viewBox', '0 0 10 10'); m.setAttribute('refX', '9'); m.setAttribute('refY', '5'); m.setAttribute('markerWidth', '8'); m.setAttribute('markerHeight', '8'); m.setAttribute('orient', 'auto-start-reverse'); const pth = document.createElementNS(NS, 'path'); pth.setAttribute('d', 'M0,0 L10,5 L0,10 z'); pth.setAttribute('class', 'cv-arrow'); if (c) pth.style.fill = c; m.appendChild(pth); defs.appendChild(m); };
+	svg.appendChild(defs);
+	const pt = (b, side) => { const { x, y } = b, { w, h } = b.n; return side === 'top' ? [x + w / 2, y] : side === 'bottom' ? [x + w / 2, y + h] : side === 'left' ? [x, y + h / 2] : [x + w, y + h / 2]; };
+	const face = (a, b) => { const dx = (b.x + b.n.w / 2) - (a.x + a.n.w / 2), dy = (b.y + b.n.h / 2) - (a.y + a.n.h / 2); return Math.abs(dx) > Math.abs(dy) ? (dx > 0 ? 'right' : 'left') : (dy > 0 ? 'bottom' : 'top'); };
+	const NORM = { top: [0, -1], bottom: [0, 1], left: [-1, 0], right: [1, 0] };
+	let mi = 0;
+	for (const e of cv.edges || []) {
+		const a = byId.get(e.from), b = byId.get(e.to); if (!a || !b) continue;
+		const fs = e.fromSide || face(a, b), ts = e.toSide || face(b, a);
+		const [x1, y1] = pt(a, fs), [x2, y2] = pt(b, ts); const d = Math.max(40, Math.hypot(x2 - x1, y2 - y1) / 3);
+		const pth = document.createElementNS(NS, 'path');
+		pth.setAttribute('d', `M${x1},${y1} C${x1 + NORM[fs][0] * d},${y1 + NORM[fs][1] * d} ${x2 + NORM[ts][0] * d},${y2 + NORM[ts][1] * d} ${x2},${y2}`);
+		pth.setAttribute('class', 'cv-edge'); const c = col(e.color); if (c) pth.style.stroke = c;
+		const id = `cvm${mi++}`; marker(id, c);
+		if (e.toEnd === 'arrow') pth.setAttribute('marker-end', `url(#${id})`);
+		if (e.fromEnd === 'arrow') pth.setAttribute('marker-start', `url(#${id})`);
+		svg.appendChild(pth);
+		if (e.label) { const t = document.createElementNS(NS, 'text'); t.setAttribute('x', (x1 + x2) / 2); t.setAttribute('y', (y1 + y2) / 2 - 6); t.setAttribute('class', 'cv-elabel'); t.setAttribute('text-anchor', 'middle'); t.textContent = e.label; svg.appendChild(t); }
+	}
+	// Pan and zoom (mouse drag, wheel, two-finger pinch).
+	let k = 1, tx = 0, ty = 0;
+	const apply = () => { stage.style.transform = `translate(${tx}px, ${ty}px) scale(${k})`; host.dataset.zoom = k.toFixed(3); };
+	const fit = () => { const r = view.getBoundingClientRect(); k = Math.min(1, r.width / W, r.height / H); tx = (r.width - W * k) / 2; ty = (r.height - H * k) / 2; apply(); };
+	const zoomAt = (f, cx, cy) => { const nk = Math.max(0.1, Math.min(4, k * f)); tx = cx - (cx - tx) * (nk / k); ty = cy - (cy - ty) * (nk / k); k = nk; apply(); };
+	fit();
+	$('.cv-tools', host).addEventListener('click', (e) => { const z = e.target.closest('[data-z]')?.dataset.z; const r = view.getBoundingClientRect(); if (z === 'fit') fit(); else if (z) zoomAt(z === 'in' ? 1.25 : 0.8, r.width / 2, r.height / 2); });
+	view.addEventListener('wheel', (e) => { e.preventDefault(); const r = view.getBoundingClientRect(); zoomAt(Math.exp(-e.deltaY * 0.0015), e.clientX - r.left, e.clientY - r.top); }, { passive: false });
+	const ptrs = new Map(); let pinch = null;
+	view.addEventListener('pointerdown', (e) => { if (e.target.closest('a, button')) return; ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY }); view.setPointerCapture(e.pointerId); if (ptrs.size === 2) { const [p1, p2] = [...ptrs.values()]; pinch = { d: Math.hypot(p1.x - p2.x, p1.y - p2.y) }; } });
+	view.addEventListener('pointermove', (e) => {
+		const prev = ptrs.get(e.pointerId); if (!prev) return;
+		const cur = { x: e.clientX, y: e.clientY }; ptrs.set(e.pointerId, cur);
+		if (ptrs.size === 2 && pinch) { const [p1, p2] = [...ptrs.values()]; const d = Math.hypot(p1.x - p2.x, p1.y - p2.y); const r = view.getBoundingClientRect(); zoomAt(d / pinch.d, (p1.x + p2.x) / 2 - r.left, (p1.y + p2.y) / 2 - r.top); pinch.d = d; }
+		else if (ptrs.size === 1) { tx += cur.x - prev.x; ty += cur.y - prev.y; apply(); }
+	});
+	const up = (e) => { ptrs.delete(e.pointerId); if (ptrs.size < 2) pinch = null; };
+	view.addEventListener('pointerup', up); view.addEventListener('pointercancel', up);
+	view.addEventListener('keydown', (e) => { const st = 40; if (e.key === '+' || e.key === '=') zoomAt(1.25, view.clientWidth / 2, view.clientHeight / 2); else if (e.key === '-') zoomAt(0.8, view.clientWidth / 2, view.clientHeight / 2); else if (e.key === '0') fit(); else if (e.key.startsWith('Arrow')) { tx += e.key === 'ArrowLeft' ? st : e.key === 'ArrowRight' ? -st : 0; ty += e.key === 'ArrowUp' ? st : e.key === 'ArrowDown' ? -st : 0; apply(); } else return; e.preventDefault(); });
+}
+
 async function viewNote(p) {
 	current.path = p;
 	const view = new URLSearchParams(location.search).get('view') || '';
@@ -349,6 +419,12 @@ async function viewNote(p) {
 	document.title = n.title + ' · dnaie_md';
 	revealInTree(p);
 	if (n.kind === 'locked' || n.kind === 'file') { main.innerHTML = lockedCard(n); return; }
+	if (n.kind === 'canvas' && !n.titleOnly) {
+		main.innerHTML = `${crumbs(p)}<div class="note-head"><h1>${esc(n.title)}</h1><div class="note-tools">${n.editable ? `<a class="btn small" href="/edit/${enc(p)}">${icon('edit')} Edit as text</a>` : ''}<a class="btn small" href="/api/v1/raw?path=${encodeURIComponent(p)}" target="_blank" rel="noopener">Source</a>${me.history ? `<a class="btn small" href="/history/${enc(p)}">${icon('history')} History</a>` : ''}</div></div>
+			<div class="meta-line"><span class="chip">Canvas</span><span>Updated ${fmtDate(n.mtime)}</span><span class="muted">Drag to move, pinch or wheel to zoom.</span></div><div id="cvHost"></div>`;
+		canvasBoard($('#cvHost'), n.canvas || { error: 'Could not read this canvas' });
+		return;
+	}
 	if (n.kind === 'base' && !n.titleOnly) {
 		// Obsidian Bases: read-only views, built on the server from the notes you can read.
 		main.innerHTML = `${crumbs(p)}<div class="note-head"><h1>${esc(n.title)}</h1><div class="note-tools">${n.editable ? `<a class="btn small" href="/edit/${enc(p)}">${icon('edit')} Edit as text</a>` : ''}<a class="btn small" href="/api/v1/raw?path=${encodeURIComponent(p)}" target="_blank" rel="noopener">Source</a>${me.history ? `<a class="btn small" href="/history/${enc(p)}">${icon('history')} History</a>` : ''}</div></div>
@@ -386,7 +462,7 @@ async function viewNote(p) {
 		try { await navigator.clipboard.writeText(location.origin + '/api/v1/raw?path=' + encodeURIComponent(p)); toast('Raw markdown link copied'); } catch { toast(p); }
 	});
 	if (n.html.includes('<math')) mathCss();
-	fillQueries($('#noteBody'));
+	fillQueries($('#noteBody')); renderMermaid($('#noteBody')); inlinePdfs($('#noteBody'));
 	// Tasks: the owner (or an editor) ticks them here; the file changes and a history entry is made.
 	$('#noteBody').addEventListener('change', async (e) => {
 		const box = e.target.closest('input.task'); if (!box || box.disabled || box.closest('.embed')) return;
@@ -421,6 +497,35 @@ async function viewNote(p) {
 const localIso = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 const localNow = () => { const d = new Date(); return localIso(d) + 'T' + String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'); };
 // /today and /daily/YYYY-MM-DD: open that day's note, making it from the daily template the first time.
+// /clip?url=&title=&text=: the share sheet (PWA share_target), the bookmarklet, or by hand. Saves a note in Inbox/.
+async function viewClip() {
+	const q = new URLSearchParams(location.search);
+	let url = q.get('url') || '', text = q.get('text') || '';
+	// Android often puts the link in text.
+	if (!url) { const m = /https?:\/\/\S+/.exec(text); if (m) { url = m[0]; text = text.replace(m[0], '').trim(); } }
+	document.title = 'Clip · dnaie_md';
+	main.innerHTML = `<h1 class="page-title">Clip to a note</h1>
+		<form id="clipForm" class="clip-form">
+			<label>Title<input name="title" value="${esc(q.get('title') || '')}" placeholder="Taken from the page if empty"></label>
+			<label>Link<input name="url" value="${esc(url)}" inputmode="url" autocapitalize="off" spellcheck="false" placeholder="https://"></label>
+			<label>Selected text<textarea name="text" rows="5">${esc(text)}</textarea></label>
+			<label>Folder<input name="folder" value="Inbox" autocapitalize="off" spellcheck="false"></label>
+			<label class="radio"><input type="checkbox" name="fetch" ${url ? 'checked' : ''}> Also save the page's article (fetched by the server, https only)</label>
+			<div class="row"><button class="btn primary" type="submit">Save clip</button><a class="btn" href="/">Cancel</a></div>
+		</form>
+		<details class="help-box"><summary>Clip from any browser</summary><p>Drag this to your bookmarks bar, then press it on any page:
+		<a class="btn small" id="bmLink" href="#">Clip to dnaie_md</a></p><p class="help">On Android, install dnaie_md as an app and use Share → dnaie_md.</p></details>`;
+	// The bookmarklet is a javascript: URL; set through the DOM (never inline script in our own page).
+	$('#bmLink').setAttribute('href', `javascript:void(location.href='${location.origin}/clip?url='+encodeURIComponent(location.href)+'&title='+encodeURIComponent(document.title)+'&text='+encodeURIComponent(String(getSelection())))`);
+	$('#bmLink').addEventListener('click', (e) => { e.preventDefault(); toast('Drag it to your bookmarks bar'); });
+	$('#clipForm').addEventListener('submit', async (e) => {
+		e.preventDefault(); const f = new FormData(e.target); const btn = $('button[type=submit]', e.target); btn.disabled = true; btn.textContent = f.get('fetch') ? 'Fetching the page…' : 'Saving…';
+		try {
+			const r = await api('/api/v1/clip', { method: 'POST', body: { title: f.get('title'), url: f.get('url'), text: f.get('text'), folder: f.get('folder'), fetch: !!f.get('fetch') } });
+			toast(r.fetched ? 'Clipped with the article' : 'Clipped'); navigate(noteUrl(r.path), { replace: true });
+		} catch (err) { toast(err.message); btn.disabled = false; btn.textContent = 'Save clip'; }
+	});
+}
 async function viewDaily(date) {
 	const r = await api('/api/v1/daily', { method: 'POST', body: { date: date || localIso(), now: localNow(), create: !!me.editor } });
 	if (r.exists === false) { main.innerHTML = `<h1 class="page-title">${esc(r.date)}</h1><p class="muted">There is no daily note for this day yet.</p><p><a class="btn" href="/daily/${r.prev}">&larr; ${esc(r.prev)}</a> <a class="btn" href="/daily/${r.next}">${esc(r.next)} &rarr;</a></p>`; return; }
@@ -434,6 +539,55 @@ async function viewRandom() {
 	await render();
 }
 // ```query blocks: results come from the search API, so they only ever list what this viewer may read.
+// ```mermaid: drawn by Mermaid in a sandboxed frame (opaque origin) that is only created on pages with a diagram; its SVG
+// comes back as text and is shown as an image (blob: URL), so nothing from it runs in the app.
+let mmFrame = null, mmReady = null; const mmWait = new Map(); let mmSeq = 0;
+function mermaidFrame() {
+	if (mmReady) return mmReady;
+	mmReady = new Promise((resolve) => {
+		mmFrame = document.createElement('iframe');
+		mmFrame.setAttribute('sandbox', 'allow-scripts'); mmFrame.setAttribute('aria-hidden', 'true'); mmFrame.setAttribute('tabindex', '-1'); mmFrame.className = 'mm-frame';
+		mmFrame.src = `/static/frames/mermaid.html?v=${BUILD}`;
+		window.addEventListener('message', (e) => {
+			if (e.source !== mmFrame.contentWindow || !e.data?.dnaieMermaid) return;
+			if (e.data.ready) return resolve();
+			mmWait.get(e.data.id)?.(e.data); mmWait.delete(e.data.id);
+		});
+		document.body.appendChild(mmFrame);
+	});
+	return mmReady;
+}
+async function renderMermaid(root) {
+	const blocks = [...(root || document).querySelectorAll('.mermaid-block')];
+	if (!blocks.length) return;
+	await mermaidFrame();
+	const theme = effectiveDark() ? 'dark' : 'default';
+	for (const b of blocks) {
+		if (b.dataset.drawn === theme) continue;
+		const id = 'm' + (++mmSeq);
+		const r = await new Promise((resolve) => { mmWait.set(id, resolve); mmFrame.contentWindow.postMessage({ id, code: b.dataset.code, theme }, '*'); setTimeout(() => resolve({ error: 'The diagram took too long to draw' }), 15000); });
+		b.querySelector('.mermaid-img, .mermaid-err')?.remove();
+		if (r.svg) {
+			const old = b.querySelector('img.mermaid-img'); if (old) URL.revokeObjectURL(old.src);
+			const img = document.createElement('img'); img.className = 'mermaid-img'; img.alt = 'Diagram'; img.src = URL.createObjectURL(new Blob([r.svg], { type: 'image/svg+xml' }));
+			b.prepend(img); b.classList.add('drawn'); b.dataset.drawn = theme;
+		} else {
+			const p = document.createElement('p'); p.className = 'err mermaid-err'; p.textContent = 'This diagram could not be drawn: ' + (r.error || 'unknown error');
+			b.prepend(p); b.classList.remove('drawn'); b.dataset.drawn = '';
+		}
+	}
+}
+
+// PDFs: an inline viewer on desktop (the browser's own, in a same-origin frame); phones keep the "Open PDF" card.
+function inlinePdfs(root) {
+	if (matchMedia('(max-width: 900px), (pointer: coarse)').matches) return;
+	for (const d of (root || document).querySelectorAll('.pdf-embed:not(.inline)')) {
+		const f = document.createElement('iframe');
+		f.className = 'pdf-frame'; f.src = d.dataset.src; f.title = d.querySelector('b')?.textContent || 'PDF'; f.loading = 'lazy';
+		if (d.dataset.height) f.style.height = d.dataset.height + 'px';
+		d.classList.add('inline'); d.prepend(f);
+	}
+}
 function fillQueries(root) {
 	for (const box of $$('.query-block', root)) {
 		const q = box.dataset.query || '';
@@ -650,6 +804,7 @@ async function viewEdit(p) {
 			<button class="fmt" data-f="undo" title="Undo" aria-label="Undo">&#8630;</button>
 			<button class="fmt" data-f="redo" title="Redo" aria-label="Redo">&#8631;</button>
 			<button class="fmt" data-f="tpl" title="Insert a template" aria-label="Insert a template">{ }</button>
+			<button class="fmt" data-f="rec" title="Record audio" aria-label="Record audio" aria-pressed="false">${icon('mic')}</button>
 			<button class="fmt" data-f="img" title="Attach an image, audio, video or PDF (or paste / drop one)" aria-label="Attach a file">${icon('image')}</button><input type="file" id="edFile" accept="image/png,image/jpeg,image/gif,image/webp,image/avif,audio/*,video/mp4,video/webm,video/quicktime,application/pdf" hidden>
 			<span class="sp"></span>
 			<button class="btn small only-narrow" id="edPrev" aria-pressed="false">Preview</button>
@@ -666,7 +821,7 @@ async function viewEdit(p) {
 	let dirty = false, saving = false;
 	if (draft && draft.content !== content && draft.at > (n?.mtime || 0)) {
 		status.innerHTML = `Unsaved changes from ${fmtDate(draft.at)} were found. <button class="btn small" id="edRestore">Restore them</button> <button class="btn small" id="edDiscard">Discard</button>`;
-		$('#edRestore').addEventListener('click', () => { ta.value = draft.content; dirty = true; status.textContent = 'Draft restored (not saved yet).'; preview(); });
+		$('#edRestore').addEventListener('click', () => { ta.value = draft.content; ta.dispatchEvent(new Event('input')); dirty = true; status.textContent = 'Draft restored (not saved yet).'; preview(); });
 		$('#edDiscard').addEventListener('click', () => { store.del(draftKey); status.textContent = ''; });
 	}
 	leaveGuard = async () => !dirty || (await confirmDialog('Leave without saving?', 'Your changes are kept as a draft on this device.', [{ label: 'Keep editing', value: false }, { label: 'Leave', value: true, primary: true }]));
@@ -682,7 +837,7 @@ async function viewEdit(p) {
 			if (hidden && fmBlock() === lastFm) return;
 			try {
 				const r = await api('/api/v1/preview', { method: 'POST', body: { path: $('#edPath').value, content: ta.value } });
-				if (!hidden) { box.innerHTML = r.html; if (r.html.includes('<math')) mathCss(); }
+				if (!hidden) { box.innerHTML = r.html; if (r.html.includes('<math')) mathCss(); renderMermaid(box); }
 				if (r.props) showProps(r.props);
 			} catch (e) { if (!hidden) box.innerHTML = `<p class="err">${esc(e.message)}</p>`; }
 		}, 350);
@@ -703,7 +858,7 @@ async function viewEdit(p) {
 		try {
 			const r = await api('/api/v1/props/set', { method: 'POST', body: { content: ta.value, ...body } });
 			if (document.activeElement && $('#edProps').contains(document.activeElement)) document.activeElement.blur();
-			ta.value = r.content; dirty = true; showCount(); store.set(draftKey, { content: ta.value, at: Date.now() });
+			ta.value = r.content; ta.dispatchEvent(new Event('input')); dirty = true; showCount(); store.set(draftKey, { content: ta.value, at: Date.now() });
 			showProps(r.props); preview();
 		} catch (e) { toast(e.message); showProps({ ok: true, rows: propRows }); }
 	};
@@ -712,7 +867,12 @@ async function viewEdit(p) {
 	const rowOf = (el) => propRows[Number(el.closest('.pr-row')?.dataset.i)];
 	pbox.addEventListener('change', (e) => {
 		const r = rowOf(e.target); if (!r) return;
-		if (e.target.classList.contains('pr-type')) return applyProp({ key: r.key, type: e.target.value, value: convert(r, e.target.value) });
+		if (e.target.classList.contains('pr-type')) {
+			const t = e.target.value;
+			// The owner's type changes also go to .obsidian/types.json (when it exists or the owner chose to keep it).
+			if (me.owner && !me.restricted) api('/api/v1/props/type', { method: 'POST', body: { key: r.key, type: t } }).then((x) => { if (x.written) toast('Type saved for Obsidian too'); }).catch(() => {});
+			return applyProp({ key: r.key, type: t, value: convert(r, t) });
+		}
 		if (e.target.classList.contains('pr-chip-in')) return;
 		if (r.type === 'checkbox') return applyProp({ key: r.key, type: r.type, value: e.target.checked });
 		applyProp({ key: r.key, type: r.type, value: r.type === 'number' ? (e.target.value === '' ? 0 : Number(e.target.value)) : e.target.value });
@@ -776,7 +936,7 @@ async function viewEdit(p) {
 		b: () => wrap('**', '**', 'bold'), i: () => wrap('*', '*', 'italic'), h: () => linePrefix('## '), w: () => wrap('[[', ']]', 'Note name'),
 		t: () => linePrefix('- [ ] '), c: () => wrap('`', '`', 'code'), q: () => linePrefix('> [!note] '), img: () => $('#edFile').click(), tpl: () => insertTemplate(),
 		ul: () => linePrefix('- '), ol: () => linePrefix('1. '), in: () => indent(1), out: () => indent(-1), link: () => wrap('[', '](https://)', 'text'), tag: () => wrap('#', '', ''),
-		date: () => wrap(localIso(), '', ''), undo: () => undoRedo(-1), redo: () => undoRedo(1),
+		date: () => wrap(localIso(), '', ''), undo: () => undoRedo(-1), redo: () => undoRedo(1), rec: () => record(),
 	})[b.dataset.f]()));
 	// Indent / outdent the current line(s) by a tab.
 	const indent = (dir) => {
@@ -841,15 +1001,16 @@ async function viewEdit(p) {
 	// Images: upload (button, paste or drop) and insert an embed where the cursor is.
 	const TYPES = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp', 'image/avif': 'avif', 'audio/mpeg': 'mp3', 'audio/mp4': 'm4a', 'audio/x-m4a': 'm4a',
 		'audio/ogg': 'ogg', 'audio/wav': 'wav', 'audio/x-wav': 'wav', 'audio/flac': 'flac', 'audio/webm': 'webm', 'video/webm': 'webm', 'video/mp4': 'mp4', 'video/quicktime': 'mov', 'application/pdf': 'pdf' };
-	const upload = async (file, { pasted = false } = {}) => {
-		const ext = file && TYPES[file.type];
+	const upload = async (file, opts = {}) => {
+		const { pasted = false } = opts;
+		const ext = file && TYPES[(file.type || '').split(';')[0]];
 		if (!ext) { toast('Images, audio, video or PDF files only'); return; }
 		// Pasted images are named the way Obsidian names them: "Pasted image 20261208221500.png".
 		const stamp = new Date().toISOString().replace(/\D/g, '').slice(0, 14);
-		const name = (pasted || !file.name || !/\.[a-z0-9]+$/i.test(file.name) ? (file.type.startsWith('image/') ? 'Pasted image ' : 'Attachment ') + stamp : file.name.replace(/\.[a-z0-9]+$/i, '')) + '.' + ext;
+		const name = (opts.recording ? 'Recording ' + stamp : pasted || !file.name || !/\.[a-z0-9]+$/i.test(file.name) ? (file.type.startsWith('image/') ? 'Pasted image ' : 'Attachment ') + stamp : file.name.replace(/\.[a-z0-9]+$/i, '')) + '.' + ext;
 		status.textContent = 'Uploading ' + name + '…';
 		try {
-			const r = await fetch('/api/v1/upload?name=' + encodeURIComponent(name) + '&note=' + encodeURIComponent($('#edPath').value), { method: 'POST', headers: { 'Content-Type': file.type, 'X-CSRF-Token': me.csrf || '' }, body: file, credentials: 'same-origin' });
+			const r = await fetch('/api/v1/upload?name=' + encodeURIComponent(name) + '&note=' + encodeURIComponent($('#edPath').value), { method: 'POST', headers: { 'Content-Type': (file.type || '').split(';')[0], 'X-CSRF-Token': me.csrf || '' }, body: file, credentials: 'same-origin' });
 			const j = await r.json().catch(() => ({}));
 			if (!r.ok) throw new Error(j.error || 'Upload failed (' + r.status + ')');
 			const s = ta.selectionStart; ta.setRangeText(j.embed + '\n', s, ta.selectionEnd, 'end'); ta.focus(); ta.dispatchEvent(new Event('input'));
@@ -889,7 +1050,36 @@ async function viewEdit(p) {
 		}
 	};
 	$('#edSave').addEventListener('click', () => save());
-	editorApi = { save: () => save(), insertTemplate: () => insertTemplate(), attach: () => $('#edFile').click() };
+	// Audio recorder: records from the microphone (MediaRecorder), uploads like an attachment, embeds it at the cursor
+	// (named like Obsidian's: "Recording 20261209031500.webm").
+	let rec = null;
+	const record = async () => {
+		const btn = $('.fmt[data-f="rec"]');
+		if (rec) { rec.stop(); return; }
+		if (!window.MediaRecorder || !navigator.mediaDevices?.getUserMedia) { toast('This browser cannot record audio'); return; }
+		let stream; try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); } catch { toast('The microphone is not available (check the browser permission)'); return; }
+		const type = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg'].find((t) => MediaRecorder.isTypeSupported(t)) || '';
+		const mr = new MediaRecorder(stream, type ? { mimeType: type } : {}); const parts = []; const t0 = Date.now();
+		rec = mr; btn?.classList.add('recording'); btn?.setAttribute('aria-pressed', 'true');
+		const tick = setInterval(() => { status.textContent = `Recording… ${Math.floor((Date.now() - t0) / 1000)} s (press the microphone again to stop)`; }, 500);
+		mr.ondataavailable = (e) => { if (e.data.size) parts.push(e.data); };
+		mr.onstop = () => {
+			clearInterval(tick); stream.getTracks().forEach((t) => t.stop()); rec = null; btn?.classList.remove('recording'); btn?.setAttribute('aria-pressed', 'false');
+			const mt = (mr.mimeType || type || 'audio/webm').split(';')[0];
+			if (parts.length) upload(new Blob(parts, { type: mt }), { recording: true }); else status.textContent = '';
+		};
+		mr.start(1000);
+	};
+	editorApi = { save: () => save(), insertTemplate: () => insertTemplate(), attach: () => $('#edFile').click(), record };
+	// Live Preview (CodeMirror 6, vendored): the default unless the person chose the plain editor in Settings. Any failure
+	// to load leaves the plain textarea, which keeps working on its own.
+	if ((me.editorMode || 'live') !== 'plain') {
+		import(`/static/editor-cm.mjs?v=${BUILD}`).then((m) => {
+			if (!document.body.contains(ta)) return;
+			m.mount(ta, { onSave: () => save(), fetchJson: (u) => api(u), toolbar: (f) => $(`.fmt[data-f="${f}"]`)?.click() });
+			$('.editor', main)?.classList.add('live');
+		}).catch(() => { /* plain editor */ });
+	}
 	main.addEventListener('keydown', (e) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); save(); } });
 	$('#edDel')?.addEventListener('click', async () => {
 		if (!(await confirmDialog('Delete this note?', 'It stays in the history, so it can be brought back.', [{ label: 'Cancel', value: false }, { label: 'Delete', value: true, primary: true }]))) return;
@@ -1033,7 +1223,8 @@ async function viewSettings() {
 		<p class="help">The link works once, for 7 days. ${me.mode === 'local' ? 'They pick a user name and password on it.' : 'They sign in with their account and approve this install.'}</p><div id="invOut"></div></section>` : ''}
 	<section><h2>Appearance</h2><p class="help">${me.hubSync ? 'Follows your account on every site.' : 'Saved in this browser.'}</p><div class="row" role="radiogroup" aria-label="Colour scheme">${[['', 'Follow this device'], ['light', 'Light'], ['dark', 'Dark']].map(([v, l]) => `<label class="radio"><input type="radio" name="theme" value="${v}" ${theme === v ? 'checked' : ''}> ${l}</label>`).join('')}</div>
 		${me.editor ? `<h3 class="sub-h">New notes</h3><div class="row"><label for="newTpl">Start new notes from</label><select id="newTpl"><option value="">An empty note</option></select></div>` : ''}
-		<h3 class="sub-h">Line breaks</h3><div class="row" role="radiogroup" aria-label="Line breaks">${[['strict', 'Markdown (a blank line starts a new paragraph)'], ['soft', 'As typed (every new line shows, like Obsidian by default)']].map(([v, l]) => `<label class="radio"><input type="radio" name="lbr" value="${v}" ${(prefs.prefs.lineBreaks || 'strict') === v ? 'checked' : ''}> ${l}</label>`).join('')}</div></section>
+		<h3 class="sub-h">Editor</h3><div class="row" role="radiogroup" aria-label="Editor">${[['live', 'Live Preview (formatting shows as you type; marks appear on the line you are editing)'], ['plain', 'Plain text with a preview beside it']].map(([v, l]) => `<label class="radio"><input type="radio" name="edmode" value="${v}" ${(prefs.prefs.editor || 'live') === v ? 'checked' : ''}> ${l}</label>`).join('')}</div>
+		<h3 class="sub-h">Line breaks</h3><div class="row" role="radiogroup" aria-label="Line breaks">${[['strict', 'Markdown (a blank line starts a new paragraph)'], ['soft', 'As typed (every new line shows, like Obsidian by default)']].map(([v, l]) => `<label class="radio"><input type="radio" name="lbr" value="${v}" ${(prefs.prefs.lineBreaks || 'strict') === v ? 'checked' : ''}> ${l}</label>`).join('')}</div>${me.owner && !me.restricted ? `<h3 class="sub-h">Obsidian</h3><label class="radio"><input type="checkbox" id="obsTypes" ${prefs.prefs.obsidianTypes ? 'checked' : ''}> Save property types for Obsidian (<code>.obsidian/types.json</code>; always kept up to date when the file is already there)</label>` : ''}</section>
 	${me.personalRoots.length ? `<section><h2>Personal area</h2><p class="help">What other people (the team, once it has access) can see of your Personal area. You always see everything; agent tokens see nothing here unless a token is made for it. Most private choice first.</p>
 		<div class="table-wrap"><table><thead><tr><th>Section</th><th>Others see</th></tr></thead><tbody>${prefs.sections.map((s) => `<tr><td>${esc(s.root)}${s.section ? ' / ' + esc(s.section) : ' (files at the top)'}</td><td><select data-sec="${esc(s.section)}" aria-label="What others see of ${esc(s.section || 'the top level')}">${prefs.modes.map((m) => `<option value="${m}" ${s.mode === m ? 'selected' : ''}>${MODE_LABEL[m]}</option>`).join('')}</select></td></tr>`).join('')}</tbody></table></div>
 		<div class="row"><label for="secDefault">New sections start as</label><select id="secDefault">${prefs.modes.map((m) => `<option value="${m}" ${prefs.prefs.sectionDefault === m ? 'selected' : ''}>${MODE_LABEL[m]}</option>`).join('')}</select></div>
@@ -1122,6 +1313,8 @@ async function viewSettings() {
 		sel.insertAdjacentHTML('beforeend', t.items.map((x) => `<option value="${esc(x.path)}"${x.path === t.newNote ? ' selected' : ''}>${esc(x.path)}</option>`).join(''));
 		sel.addEventListener('change', async () => { try { await api('/api/v1/prefs', { method: 'PUT', body: { newNoteTemplate: sel.value } }); toast('Saved'); } catch (e) { toast(e.message); } });
 	}).catch(() => {});
+	$$('input[name=edmode]').forEach((r) => r.addEventListener('change', async () => { try { await api('/api/v1/prefs', { method: 'PUT', body: { editor: r.value } }); me.editorMode = r.value; toast('Saved'); } catch (e) { toast(e.message); } }));
+	$('#obsTypes')?.addEventListener('change', async (e) => { try { await api('/api/v1/prefs', { method: 'PUT', body: { obsidianTypes: e.target.checked } }); toast('Saved'); } catch (err) { toast(err.message); } });
 	$$('input[name=lbr]').forEach((r) => r.addEventListener('change', async () => { try { await api('/api/v1/prefs', { method: 'PUT', body: { lineBreaks: r.value } }); toast('Saved'); } catch (e) { toast(e.message); } }));
 	$('#savePrefs')?.addEventListener('click', async () => {
 		const sections = {}; $$('select[data-sec]').forEach((s) => { sections[s.dataset.sec] = s.value; });
@@ -1191,6 +1384,7 @@ const COMMANDS = [
 	{ id: 'save', name: 'Save', keys: 'Ctrl S', when: () => !!editorApi, run: () => editorApi.save() },
 	{ id: 'template', name: 'Insert template', when: () => !!editorApi, run: () => editorApi.insertTemplate() },
 	{ id: 'attach', name: 'Attach a file', when: () => !!editorApi, run: () => editorApi.attach() },
+	{ id: 'record', name: 'Record audio', when: () => !!editorApi, run: () => editorApi.record() },
 	{ id: 'graph', name: 'Open the link graph', run: () => navigate('/graph') },
 	{ id: 'tags', name: 'Browse tags', run: () => navigate('/tags') },
 	{ id: 'recent', name: 'Recently changed notes', run: () => navigate('/recent') },
@@ -1330,3 +1524,5 @@ async function membersSection(host) {
 	if (new URLSearchParams(location.search).get('welcome')) { history.replaceState(null, '', location.pathname); toast('All set. This install is yours.'); }
 	checkVersion();
 })();
+// Mermaid diagrams follow the theme.
+window.addEventListener('themechange', () => { if (mmReady) renderMermaid(document); });

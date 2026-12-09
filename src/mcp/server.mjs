@@ -16,7 +16,7 @@ import fs from 'node:fs';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = "2026.12.15";
+const VERSION = "2026.12.17";
 const URL_ = String(process.env.NOTES_URL || 'http://localhost:8137').replace(/\/+$/, '');
 const DEFAULT_WS = String(process.env.NOTES_WORKSPACE || '').trim();
 function token() {
