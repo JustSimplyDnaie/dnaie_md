@@ -155,6 +155,18 @@ export function wikiTargets(body) {
 	for (const m of noCode.matchAll(WIKI_RE)) if (m[1].trim()) out.push(m[1].trim());
 	return out;
 }
+// ![alt](relative/picture.png) and [text](relative/file.pdf): attachments a note refers to by relative path.
+export function mdAttachTargets(body) {
+	const noCode = body.replace(/```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]*`/g, ' ');
+	const out = [];
+	for (const m of noCode.matchAll(/!?\[[^\]\n]*\]\(<?([^)\s>]+)>?(?:\s+"[^"]*")?\)/g)) {
+		const u = m[1];
+		if (/^[a-z][a-z0-9+.-]*:/i.test(u) || u.startsWith('#')) continue;
+		const p = u.split('#')[0];
+		if (/\.(png|jpe?g|gif|webp|avif|mp3|m4a|ogg|oga|wav|flac|webm|mp4|m4v|mov|ogv|pdf)$/i.test(p)) { try { out.push(decodeURIComponent(p)); } catch { out.push(p); } }
+	}
+	return out;
+}
 // [text](relative/path.md) occurrences.
 export function mdLinkTargets(body) {
 	const noCode = body.replace(/```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]*`/g, ' ');

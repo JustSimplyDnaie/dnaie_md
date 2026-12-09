@@ -7,6 +7,7 @@
 //   NOTES_URL         the install, e.g. https://notes.example.com or http://localhost:8137 (default)
 //   NOTES_TOKEN_FILE  file holding an API token (Settings → Agent tokens, or admin.mjs token create); or
 //   NOTES_TOKEN       the token itself (a file is better: it stays out of process lists and configs)
+//   NOTES_WORKSPACE   optional (hosted): the workspace tools use when they don't name one (a token may reach several)
 //
 //   claude mcp add --scope user dnaie-notes -e NOTES_URL=https://notes.example.com -e NOTES_TOKEN_FILE=$HOME/.config/dnaie-notes/token -- node /path/to/mcp/server.mjs
 //
@@ -14,8 +15,9 @@
 import fs from 'node:fs';
 import readline from 'node:readline';
 
-const VERSION = "2026.12.12";
+const VERSION = "2026.12.13";
 const URL_ = String(process.env.NOTES_URL || 'http://localhost:8137').replace(/\/+$/, '');
+const DEFAULT_WS = String(process.env.NOTES_WORKSPACE || '').trim();
 function token() {
 	if (process.env.NOTES_TOKEN) return process.env.NOTES_TOKEN.trim();
 	const f = process.env.NOTES_TOKEN_FILE;
@@ -38,58 +40,98 @@ async function call(path, opts = {}) {
 	return raw ? text : j;
 }
 
-let info = null;
-async function about() { if (!info) info = await call('/api/v1/token'); return info; }
+const infos = new Map();
+async function about(ws) { const k = ws || ''; if (!infos.has(k)) infos.set(k, await call('/api/v1/token', { workspace: ws })); return infos.get(k); }
 
 const strip = (h) => String(h || '').replace(/<mark>/g, '«').replace(/<\/mark>/g, '»').replace(/<[^>]+>/g, '').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'");
 const when = (ms) => (ms ? new Date(ms).toISOString().slice(0, 16).replace('T', ' ') : '');
 const q = (o) => new URLSearchParams(Object.entries(o).filter(([, v]) => v !== undefined && v !== '' && v !== null).map(([k, v]) => [k, String(v)])).toString();
+// Every tool takes an optional workspace (a token may reach more than one; see the workspaces tool).
+const WS = { workspace: { type: 'string', description: 'Workspace id (see workspaces); default: the token\'s own' } };
+const get = (path, a, o = {}) => call(path, { ...o, workspace: a.workspace || undefined });
+const facts = (x) => [x.project && `project ${[].concat(x.project).join('/')}`, x.area && `area ${[].concat(x.area).join('/')}`, x.status && `status ${[].concat(x.status).join('/')}`, x.updated && `updated ${x.updated}`].filter(Boolean).join(', ');
+const line = (x) => `- ${x.title} — ${x.path}${facts(x) ? ` (${facts(x)})` : x.mtime ? ` (changed ${when(x.mtime)})` : ''}${x.alias ? ` [alias "${x.alias}"]` : ''}${x.description ? `\n  ${x.description}` : ''}${x.snippet ? `\n  …${strip(x.snippet)}` : ''}`;
 
 const READ_TOOLS = [
-	{ name: 'search', description: 'Full-text search of the notes this token can read. Returns paths, titles and snippets (matches in «»). Use get to read a note.',
-		inputSchema: { type: 'object', properties: { query: { type: 'string', description: 'Words to find; "quotes" for a phrase' }, folder: { type: 'string', description: 'Only under this folder, e.g. Team' }, limit: { type: 'integer', minimum: 1, maximum: 100 } }, required: ['query'] },
+	{ name: 'search', description: 'Search notes: words (full text) and/or front-matter filters project, area, status, tag. Also returns notes whose title or alias matches. Use get to read one.',
+		inputSchema: { type: 'object', properties: { query: { type: 'string', description: 'Words; "quotes" for a phrase; may be empty when filtering' }, project: { type: 'string' }, area: { type: 'string' }, status: { type: 'string' }, tag: { type: 'string' }, folder: { type: 'string', description: 'Only under this folder' }, limit: { type: 'integer', minimum: 1, maximum: 100 }, ...WS } },
 		run: async (a) => {
-			const r = await call('/api/v1/search?' + q({ q: a.query, prefix: a.folder, limit: a.limit || 20 }));
-			if (!r.results.length) return `No results for "${a.query}".`;
-			return `${r.total} result(s) for "${a.query}":\n\n` + r.results.map((x) => `- ${x.title} — ${x.path}${x.mtime ? ` (updated ${when(x.mtime)})` : ''}${x.snippet ? `\n  ${strip(x.snippet)}` : ''}`).join('\n');
+			const r = await get('/api/v1/search?' + q({ q: a.query || '', project: a.project, area: a.area, status: a.status, tag: a.tag, prefix: a.folder, limit: a.limit || 20, meta: 1 }), a);
+			if (r.error) return `Search problem: ${r.error}`;
+			const head = r.matches?.length ? `Title/alias matches:\n${r.matches.map(line).join('\n')}\n\n` : '';
+			if (!r.results.length) return head + `No results${a.query ? ` for "${a.query}"` : ''}${r.filters ? ' with ' + JSON.stringify(r.filters) : ''}.`;
+			return head + `${r.total} result(s):\n` + r.results.map(line).join('\n');
+		} },
+	{ name: 'find', description: 'Resolve a name to notes by alias, title or file name (e.g. "Shield" or "SimplyServices Shield"). Best first.',
+		inputSchema: { type: 'object', properties: { name: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: 50 }, ...WS }, required: ['name'] },
+		run: async (a) => { const r = await get('/api/v1/find?' + q({ q: a.name, limit: a.limit || 8 }), a); return r.items.length ? r.items.map((x) => line({ ...x, alias: x.match === 'alias' ? x.alias : '' })).join('\n') : `Nothing called "${a.name}".`; } },
+	{ name: 'project', description: 'A project in one call: its _index note plus every note in its folder with a one-line description. Leave name empty to list projects.',
+		inputSchema: { type: 'object', properties: { name: { type: 'string', description: 'Folder, project: value or alias, e.g. Kedi or Retesseo/Shield' }, ...WS } },
+		run: async (a) => {
+			const r = await get('/api/v1/project?' + q({ name: a.name || '' }), a);
+			if (!r.project) return `${r.error ? r.error + '. ' : ''}Projects:\n` + (r.projects || []).map(line).join('\n');
+			return `Project: ${r.project.title} (${r.project.path})${facts(r.project) ? ' — ' + facts(r.project) : ''}\n\n${r.markdown}\n\n---\nNotes in ${r.folder || 'the top level'} (${r.notes.length}):\n${r.notes.map(line).join('\n')}${r.folders.length ? `\nSubfolders: ${r.folders.join(', ')}` : ''}`;
 		} },
 	{ name: 'get', description: 'Read one note: its markdown, tags, backlinks and a hash (pass the hash to write to avoid overwriting someone else\'s change).',
-		inputSchema: { type: 'object', properties: { path: { type: 'string', description: 'Vault path, e.g. Team/Plans.md' } }, required: ['path'] },
+		inputSchema: { type: 'object', properties: { path: { type: 'string', description: 'Vault path, e.g. Team/Plans.md' }, ...WS }, required: ['path'] },
 		run: async (a) => {
-			const n = await call('/api/v1/note?' + q({ path: a.path, render: 0 }));
+			const n = await get('/api/v1/note?' + q({ path: a.path, render: 0 }), a);
 			if (n.markdown === undefined) return `${n.title} (${n.path}): only the title is visible to this token.`;
 			const bl = n.backlinks?.items?.length ? `\nLinked from: ${n.backlinks.items.map((x) => x.path).join(', ')}` : '';
 			return `Path: ${n.path}\nTitle: ${n.title}\nUpdated: ${when(n.mtime)}\nHash: ${n.hash}\nEditable with this token: ${n.editable ? 'yes' : 'no'}${n.tags?.length ? `\nTags: ${n.tags.join(', ')}` : ''}${bl}\n\n---\n${n.markdown}`;
 		} },
 	{ name: 'list', description: 'List notes (path, title, updated) under a folder, A to Z. Page with cursor.',
-		inputSchema: { type: 'object', properties: { folder: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: 500 }, cursor: { type: 'string', description: 'The "next" value from the previous page' } } },
+		inputSchema: { type: 'object', properties: { folder: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: 500 }, cursor: { type: 'string', description: 'The "next" value from the previous page' }, ...WS } },
 		run: async (a) => {
-			const r = await call('/api/v1/notes?' + q({ prefix: a.folder, limit: a.limit || 100, cursor: a.cursor }));
+			const r = await get('/api/v1/notes?' + q({ prefix: a.folder, limit: a.limit || 100, cursor: a.cursor }), a);
 			if (!r.items.length) return 'Nothing here this token can see.';
 			return `${r.total} item(s)${a.folder ? ' under ' + a.folder : ''}:\n` + r.items.map((x) => `- ${x.path}${x.title && !x.path.endsWith(x.title + '.md') ? ` — ${x.title}` : ''}${x.locked ? ' [locked]' : ''} (${when(x.mtime)})`).join('\n') + (r.next ? `\n\nMore: call list with cursor "${r.next}"` : '');
 		} },
 	{ name: 'recent', description: 'Most recently changed notes this token can read.',
-		inputSchema: { type: 'object', properties: { limit: { type: 'integer', minimum: 1, maximum: 200 } } },
-		run: async (a) => { const r = await call('/api/v1/recent?' + q({ limit: a.limit || 20 })); return r.items.map((x) => `- ${when(x.mtime)}  ${x.path}`).join('\n') || 'Nothing yet.'; } },
-	{ name: 'backlinks', description: 'Notes that link to a note.',
-		inputSchema: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
-		run: async (a) => { const r = await call('/api/v1/backlinks?' + q({ path: a.path })); return r.items.map((x) => `- ${x.title} — ${x.path}`).join('\n') || 'No backlinks this token can see.'; } },
-	{ name: 'about', description: 'What this connection can read and write (the token\'s scopes).',
+		inputSchema: { type: 'object', properties: { limit: { type: 'integer', minimum: 1, maximum: 200 }, ...WS } },
+		run: async (a) => { const r = await get('/api/v1/recent?' + q({ limit: a.limit || 20 }), a); return r.items.map((x) => `- ${when(x.mtime)}  ${x.path}`).join('\n') || 'Nothing yet.'; } },
+	{ name: 'backlinks', description: 'Notes that link to a note, with the linking line.',
+		inputSchema: { type: 'object', properties: { path: { type: 'string' }, ...WS }, required: ['path'] },
+		run: async (a) => { const r = await get('/api/v1/backlinks?' + q({ path: a.path }), a); return r.items.map((x) => `- ${x.title} — ${x.path}${x.context ? `\n  ${strip(x.context)}` : ''}`).join('\n') || 'No backlinks this token can see.'; } },
+	{ name: 'outgoing', description: 'Links from a note: the notes it links to, and [[links]] to notes that do not exist.',
+		inputSchema: { type: 'object', properties: { path: { type: 'string' }, ...WS }, required: ['path'] },
+		run: async (a) => { const r = await get('/api/v1/outgoing?' + q({ path: a.path }), a); return r.items.map((x) => (x.missing ? `- [[${x.raw}]] (no such note)` : `- ${x.title} — ${x.path}`)).join('\n') || 'No links.'; } },
+	{ name: 'tags', description: 'All tags with how many notes use each.',
+		inputSchema: { type: 'object', properties: { ...WS } },
+		run: async (a) => { const r = await get('/api/v1/tags', a); return r.tags.map((t) => `#${t.tag} (${t.count})`).join(', ') || 'No tags.'; } },
+	{ name: 'random', description: 'A random note (its path). Good for reviews.',
+		inputSchema: { type: 'object', properties: { ...WS } },
+		run: async (a) => { const r = await get('/api/v1/random', a); return `Random note: ${r.path}`; } },
+	{ name: 'daily', description: 'The daily note for a date (default today): read it; with create: true (write access) make it from the daily template if missing.',
+		inputSchema: { type: 'object', properties: { date: { type: 'string', description: 'YYYY-MM-DD' }, create: { type: 'boolean' }, ...WS } },
+		run: async (a) => {
+			let d = await get('/api/v1/daily?' + q({ date: a.date }), a);
+			if (!d.exists && a.create) { await get('/api/v1/daily', a, { method: 'POST', body: { date: d.date } }); d = { ...d, exists: true }; }
+			if (!d.exists) return `No daily note for ${d.date} yet (${d.path}).${d.writable ? ' Call daily with create: true to make it.' : ''}`;
+			const n = await get('/api/v1/note?' + q({ path: d.path, render: 0 }), a);
+			return `Daily note ${d.date} (${d.path}, hash ${n.hash}); previous ${d.prev}, next ${d.next}\n\n---\n${n.markdown ?? ''}`;
+		} },
+	{ name: 'workspaces', description: 'Workspaces this connection can reach (pass the id as workspace to other tools).',
 		inputSchema: { type: 'object', properties: {} },
-		run: async () => { const t = await about(); const s = t.scopes; return `Connected to ${t.site} ${t.version} at ${where} as token "${t.name}".\nReads: ${(s.read || []).map((x) => x || 'everything outside Personal').join(', ') || 'nothing outside Personal'}${s.personal?.length ? '; Personal: ' + s.personal.join(', ') : ''}.\nWrites: ${(s.write || []).length ? s.write.map((x) => x || 'everywhere it can read').join(', ') : 'nothing (read-only)'}.${t.expires ? `\nExpires ${when(t.expires)}.` : ''}`; } },
+		run: async () => { const r = await call('/api/v1/workspaces'); return r.workspaces.map((w) => `- ${w.id}: ${w.name}${w.home ? ' (default)' : w.write ? ' (read + write)' : ' (read only)'}`).join('\n'); } },
+	{ name: 'about', description: 'What this connection can read and write (the token\'s scopes).',
+		inputSchema: { type: 'object', properties: { ...WS } },
+		run: async (a) => { const t = await about(a.workspace); const s = t.scopes; return `Connected to ${t.site} ${t.version} at ${where}${t.workspace ? `, workspace ${t.workspace}` : ''}, as token "${t.name}".\nReads: ${(s.read || []).map((x) => x || 'everything outside Personal').join(', ') || 'nothing outside Personal'}${s.personal?.length ? '; Personal: ' + s.personal.join(', ') : ''}${t.limited ? ' (limited to what its person may see here)' : ''}.\nWrites: ${(s.write || []).length ? s.write.map((x) => x || 'everywhere it can read').join(', ') : 'nothing (read-only)'}${t.readOnly?.length ? `; read-only: ${t.readOnly.join(', ')}` : ''}.${t.expires ? `\nExpires ${when(t.expires)}.` : ''}`; } },
 ];
 const WRITE_TOOLS = [
 	{ name: 'write', description: 'Create a note or replace its whole content (markdown). Only in folders this token may write. Every save is kept in the history. Pass base_hash from get when editing.',
-		inputSchema: { type: 'object', properties: { path: { type: 'string', description: 'e.g. Team/Meeting 2026-12-08.md (must end in .md)' }, content: { type: 'string' }, base_hash: { type: 'string' }, message: { type: 'string', description: 'Short history message' }, redact_secrets: { type: 'boolean' } }, required: ['path', 'content'] },
-		run: async (a) => { const r = await call('/api/v1/note', { method: 'PUT', body: { path: a.path, content: a.content, baseHash: a.base_hash, message: a.message, allowRedact: !!a.redact_secrets } }); return `Saved ${r.path} (hash ${r.hash})${r.redacted ? `, ${r.redacted} secret-looking part(s) redacted` : ''}.`; } },
+		inputSchema: { type: 'object', properties: { path: { type: 'string', description: 'e.g. Team/Meeting 2026-12-08.md (must end in .md)' }, content: { type: 'string' }, base_hash: { type: 'string' }, message: { type: 'string', description: 'Short history message' }, redact_secrets: { type: 'boolean' }, ...WS }, required: ['path', 'content'] },
+		run: async (a) => { const r = await get('/api/v1/note', a, { method: 'PUT', body: { path: a.path, content: a.content, baseHash: a.base_hash, message: a.message, allowRedact: !!a.redact_secrets } }); return `Saved ${r.path} (hash ${r.hash})${r.redacted ? `, ${r.redacted} secret-looking part(s) redacted` : ''}.`; } },
 	{ name: 'append', description: 'Add text to the end of a note (creates it if missing). Good for logs and running notes.',
-		inputSchema: { type: 'object', properties: { path: { type: 'string' }, text: { type: 'string' }, title: { type: 'string', description: 'Heading if the note is new' }, message: { type: 'string' }, redact_secrets: { type: 'boolean' } }, required: ['path', 'text'] },
-		run: async (a) => { const r = await call('/api/v1/note/append', { method: 'POST', body: { path: a.path, text: a.text, title: a.title, message: a.message, allowRedact: !!a.redact_secrets } }); return `Appended to ${r.path} (hash ${r.hash})${r.redacted ? `, ${r.redacted} secret-looking part(s) redacted` : ''}.`; } },
+		inputSchema: { type: 'object', properties: { path: { type: 'string' }, text: { type: 'string' }, title: { type: 'string', description: 'Heading if the note is new' }, message: { type: 'string' }, redact_secrets: { type: 'boolean' }, ...WS }, required: ['path', 'text'] },
+		run: async (a) => { const r = await get('/api/v1/note/append', a, { method: 'POST', body: { path: a.path, text: a.text, title: a.title, message: a.message, allowRedact: !!a.redact_secrets } }); return `Appended to ${r.path} (hash ${r.hash})${r.redacted ? `, ${r.redacted} secret-looking part(s) redacted` : ''}.`; } },
 ];
 
 async function tools() {
+	// Write tools show when the token can write in its own workspace or any workspace it is linked to.
 	let canWrite = false;
 	try { canWrite = !!(await about()).canWrite; } catch { /* listed read tools still explain the error when called */ }
+	if (!canWrite) { try { canWrite = (await call('/api/v1/workspaces')).workspaces.some((w) => w.write); } catch { /* older server */ } }
 	return canWrite ? [...READ_TOOLS, ...WRITE_TOOLS] : READ_TOOLS;
 }
 
@@ -102,7 +144,7 @@ async function handle(m) {
 	try {
 		if (method === 'initialize') {
 			return reply({ protocolVersion: params?.protocolVersion || '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'dnaie-notes', version: VERSION },
-				instructions: 'dnaie_md: a markdown knowledge base. Use search to find notes, get to read one, list/recent to browse. If write/append are available, keep notes in markdown, pass base_hash from get when editing, and never put secrets in notes.' });
+				instructions: 'dnaie_md: a markdown knowledge base. Notes have front-matter (project, area, status, updated, tags, aliases); project folders have an _index.md. Start with find (a name or alias), project (a whole project in one call) or search (words and/or project/area/status/tag filters); get reads a note. workspaces lists the workspaces this connection reaches; pass workspace to any tool. If write/append are available, pass base_hash from get when editing and never put secrets in notes.' });
 		}
 		if (method === 'ping') return reply({});
 		if (method === 'tools/list') return reply({ tools: (await tools()).map(({ run, ...t }) => t) });
@@ -120,9 +162,9 @@ return { handle };
 }
 
 // ---- stdio: run as a program ----
-async function apiFetch(path, { method = 'GET', body, raw = false } = {}) {
+async function apiFetch(path, { method = 'GET', body, raw = false, workspace } = {}) {
 	const r = await fetch(URL_ + path, {
-		method, headers: { Authorization: 'Bearer ' + token(), Accept: raw ? 'text/markdown' : 'application/json', 'User-Agent': `dnaie-notes-mcp/${VERSION}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
+		method, headers: { Authorization: 'Bearer ' + token(), Accept: raw ? 'text/markdown' : 'application/json', 'User-Agent': `dnaie-notes-mcp/${VERSION}`, ...(body ? { 'Content-Type': 'application/json' } : {}), ...((workspace || DEFAULT_WS) ? { 'X-Notes-Workspace': String(workspace || DEFAULT_WS) } : {}) },
 		body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(30000),
 	});
 	return { status: r.status, ok: r.ok, text: await r.text() };

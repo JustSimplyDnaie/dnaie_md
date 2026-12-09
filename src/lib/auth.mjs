@@ -310,8 +310,23 @@ export function redeemPickup(code) {
 	return Buffer.concat([d.update(b.subarray(28)), d.final()]).toString('utf8');
 }
 
+/** A token from another workspace that the router has checked and linked here (x-notes-delegate). It acts with the
+ *  link's scopes, and never more than its person may do in this workspace (personViewer of its owner, folder rules included). */
+function delegatedToken(req) {
+	const d = routerSigned(req, 'delegate');
+	if (!d || typeof d.owner !== 'string' || !/^[A-Za-z0-9]{2,24}$/.test(String(d.home || '')) || !/^[A-Za-z0-9-]{4,60}$/.test(String(d.tokenId || ''))) return null;
+	const sc = d.scopes && typeof d.scopes === 'object' ? d.scopes : {};
+	const list = (x, def) => (Array.isArray(x) ? x : def).map((s) => String(s)).filter((s) => s === '' || (!s.split('/').includes('..') && s.length < 200)).slice(0, 20);
+	return { id: `${d.home}:${d.tokenId}`, name: String(d.name || 'token').slice(0, 80), owner: d.owner, expires: 0, delegated: d.home,
+		scopes: { read: list(sc.read, ['']), personal: [], write: list(sc.write, []), import: [], ...(sc.rules ? { rules: sc.rules } : {}) } };
+}
+
 /** Work out who is asking. */
 export function viewerFor(req) {
+	if (authMode() === 'hosted' && !req.headers.authorization) {
+		const dt = delegatedToken(req);
+		if (dt) return { viewer: tokenViewer(dt), token: dt };
+	}
 	const tk = tokenFrom(req);
 	if (tk === false) return { viewer: anonViewer(), badToken: true };
 	if (tk) return { viewer: tokenViewer(tk), token: tk };

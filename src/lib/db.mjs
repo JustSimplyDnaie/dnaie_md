@@ -75,6 +75,8 @@ export function open() {
 	for (const col of ['invite', 'purpose']) {
 		try { db.exec(`ALTER TABLE logins ADD COLUMN ${col} TEXT NOT NULL DEFAULT ''`); } catch { /* already there */ }
 	}
+	// 2026.12.13: members of a shared workspace can have folder rules (JSON { rules, def }; '' = none).
+	try { db.exec("ALTER TABLE members ADD COLUMN rules TEXT NOT NULL DEFAULT ''"); } catch { /* already there */ }
 	return db;
 }
 

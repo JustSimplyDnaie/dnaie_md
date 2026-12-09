@@ -51,23 +51,80 @@ export function memberRole(uid) {
 	return r ? r.role : '';
 }
 
+// ---- Folder rules (shared workspaces) ----
+// A member (or token) can carry rules: { rules: { "<folder>": "write" | "read" | "hidden" }, def: <mode for everything else> }.
+// The longest matching folder wins. "hidden" means the folder does not exist for them: every listing, search, link,
+// embed, attachment and history answer goes through level(), which returns NONE there. Rules only ever narrow access.
+export const RULE_MODES = ['write', 'read', 'hidden'];
+const CAP = { write: WRITE, read: READ, hidden: NONE };
+export function cleanRules(o) {
+	const out = { rules: {}, def: RULE_MODES.includes(o?.def) ? o.def : 'write' };
+	for (const [k, v] of Object.entries(o?.rules || {})) {
+		const key = String(k).replace(/^\/+|\/+$/g, '');
+		if (key && key.length <= 200 && !key.split('/').some((x) => x === '..' || x === '.' || x === '') && RULE_MODES.includes(v)) out.rules[key] = v;
+	}
+	return out;
+}
+/** Mode of one rule set for path p. */
+export function ruleMode(r, p) {
+	let best = '', mode = r.def || 'write';
+	for (const [k, v] of Object.entries(r.rules || {})) if ((p === k || p.startsWith(k + '/')) && k.length > best.length) { best = k; mode = v; }
+	return mode;
+}
+/** Highest level the viewer's folder rules allow at p (WRITE when there are none). */
+export function folderCap(v, p) {
+	let cap = WRITE;
+	for (const r of v.ruleSets || []) cap = Math.min(cap, CAP[ruleMode(r, p)] ?? NONE);
+	return cap;
+}
+export const restricted = (v) => !!(v.ruleSets && v.ruleSets.length);
+/** Folder prefixes that are read-only for this viewer (for the UI; hidden ones are never listed). */
+export function readOnlyRuleFolders(v) {
+	const out = new Set();
+	for (const r of v.ruleSets || []) for (const [k, m] of Object.entries(r.rules || {})) if (m === 'read') out.add(k);
+	return [...out];
+}
+/** Text that must not appear in what this viewer is shown (history messages): hidden folder names, or everything when the default is hidden. */
+export function hiddenWords(v) {
+	const out = new Set(); let all = false;
+	for (const r of v.ruleSets || []) { if (r.def === 'hidden') all = true; for (const [k, m] of Object.entries(r.rules || {})) if (m === 'hidden') out.add(k); }
+	return { all, words: [...out] };
+}
+/** People added to this workspace with their folder rules: uid -> { name, role, rules, def }. */
+export function memberRow(uid) {
+	if (!uid) return null;
+	return open().prepare('SELECT uid, name, role, rules FROM members WHERE uid = ?').get(uid) || null;
+}
+function memberRules(row) {
+	if (!row || !row.rules) return null;
+	try { return cleanRules(JSON.parse(row.rules)); } catch { return { rules: {}, def: 'hidden' }; }
+}
+/** Members who have folder rules (shared workspaces), as viewers. */
+export function restrictedMembers() {
+	return open().prepare("SELECT uid FROM members WHERE rules != ''").all().map((r) => personViewer(r.uid));
+}
+
 /** Viewer for a signed-in account. The owner is always an editor; config lists and members add more. */
 export function personViewer(uid, roles = [], name = '') {
-	const c = config(), a = c.access, m = memberRole(uid);
+	const c = config(), a = c.access, row = memberRow(uid), m = row ? row.role : '';
 	const owner = !!uid && uid === c.owner;
 	const editor = owner || m === 'editor' || inList(a.editors, uid, roles);
 	const team = editor || m === 'team' || inList(a.team, uid, roles);
-	return { kind: 'person', uid, roles, name, owner, editor, team, allowed: editor || team };
+	const r = owner ? null : memberRules(row);
+	return { kind: 'person', uid, roles, name, owner, editor, team, allowed: editor || team, ruleSets: r ? [r] : [] };
 }
 export const anonViewer = () => ({ kind: 'anon', uid: '', editor: false, team: false, allowed: false });
 export const localViewer = () => ({ kind: 'local', uid: config().owner, owner: true, editor: true, team: true, allowed: true });
 export function tokenViewer(t) {
 	const owner = personViewer(t.owner);
-	return { kind: 'token', uid: t.owner, name: t.name, tokenId: t.id, scopes: t.scopes, editor: false, team: false, allowed: owner.editor };
+	// A token never has more than the person it belongs to: their folder rules, plus the token's own (optional).
+	const ruleSets = [...owner.ruleSets];
+	if (t.scopes?.rules && typeof t.scopes.rules === 'object') ruleSets.push(cleanRules(t.scopes.rules));
+	return { kind: 'token', uid: t.owner, name: t.name, tokenId: t.id, scopes: t.scopes, editor: false, team: false, allowed: owner.editor, ruleSets };
 }
 /** May this token write (create, edit, append) at path p? Write prefixes never reach past the read scope. */
 export function tokenCanWrite(v, p) {
-	if (v.kind !== 'token' || !v.allowed || isReadOnlyArea(p)) return false;
+	if (v.kind !== 'token' || !v.allowed || isReadOnlyArea(p) || folderCap(v, p) < WRITE) return false;
 	const z = zoneOf(p);
 	if (!prefixOk(v.scopes?.write, p)) return false;
 	return z ? v.uid === z.owner && prefixOk(v.scopes?.personal, p) : prefixOk(v.scopes?.read, p);
@@ -115,6 +172,10 @@ function prefixOk(list, p) {
 /** Access level of a viewer to an entry { path, kind, is_dir, fm }. */
 export function level(e, v) {
 	if (!e) return NONE;
+	const cap = folderCap(v, e.path);
+	return cap === NONE ? NONE : Math.min(cap, baseLevel(e, v));
+}
+function baseLevel(e, v) {
 	const z = zoneOf(e.path, e.is_dir);
 	const canEdit = (lvl) => (lvl === READ && (e.kind === 'note' || e.kind === 'text') && !isReadOnlyArea(e.path) ? WRITE : lvl);
 	if (v.kind === 'local') return canEdit(READ);

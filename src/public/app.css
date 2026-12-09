@@ -506,3 +506,8 @@ details.imgs summary { cursor: pointer; font-weight: 600; }
 	.main.kb-open .ed-panes { padding-bottom: 64px; }
 }
 .ac.slash { min-width: 200px; }
+
+/* Workspace switcher (hosted, people in more than one workspace) and members' folder rules */
+.ws-switch { padding: 8px 10px 0; }
+.ws-switch select { width: 100%; }
+.member + .member { margin-top: 1.2rem; }

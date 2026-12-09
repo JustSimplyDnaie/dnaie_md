@@ -87,12 +87,19 @@ function confirmDialog(title, text, buttons) {
 }
 
 // ---- Theme ----
+// Dark unless the person chose otherwise (as dnaie.com does): the server renders data-theme="dark" when there is no
+// dnaie_theme cookie; "Follow this device" is remembered in this browser.
+const themeCookie = () => (/(?:^|;\s*)dnaie_theme=(light|dark|amoled)/.exec(document.cookie) || [])[1] || '';
+const followsDevice = () => { try { return localStorage.getItem('md-theme-follow') === '1'; } catch { return false; } };
+if (!themeCookie() && followsDevice()) delete document.documentElement.dataset.theme;
+else if (!themeCookie() && !document.documentElement.dataset.theme) document.documentElement.dataset.theme = 'dark';
 function effectiveDark() {
 	const t = document.documentElement.dataset.theme;
 	return t ? t === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
 }
 function setTheme(t) {
 	if (t) document.documentElement.dataset.theme = t; else delete document.documentElement.dataset.theme;
+	try { if (t) localStorage.removeItem('md-theme-follow'); else localStorage.setItem('md-theme-follow', '1'); } catch { /* private window */ }
 	const dom = document.documentElement.dataset.cookieDomain;
 	document.cookie = `dnaie_theme=${t};${dom ? ` domain=${dom};` : ''} path=/; ${t ? 'max-age=31536000' : 'max-age=0'};${location.protocol === 'https:' ? ' secure;' : ''} samesite=lax`;
 	api('/api/v1/theme', { method: 'POST', body: { theme: t } }).catch(() => {});
@@ -293,9 +300,10 @@ async function viewFolder(dir) {
 	const { items } = await api('/api/v1/tree?dir=' + encodeURIComponent(dir));
 	document.title = dir.split('/').pop() + ' · dnaie_md';
 	const ro = (me.readOnlyFolders || []).some((f) => dir === f || dir.startsWith(f + '/'));
-	const canNew = me.editor && !ro;
+	const roRule = (me.readOnlyRules || []).some((f) => dir === f || dir.startsWith(f + '/'));
+	const canNew = me.editor && !ro && !roRule;
 	main.innerHTML = `${crumbs(dir, true)}<div class="note-head"><h1>${esc(dir.split('/').pop())}</h1>${canNew ? `<div class="note-tools"><a class="btn small" href="/new?dir=${encodeURIComponent(dir)}">${icon('plus')} New note here</a></div>` : ''}</div>
-	<p class="meta-line">${items.length} item${items.length === 1 ? '' : 's'}${ro ? ' · copies from elsewhere, read-only here' : ''}</p>
+	<p class="meta-line">${items.length} item${items.length === 1 ? '' : 's'}${ro ? ' · copies from elsewhere, read-only here' : roRule ? ' · read-only for you' : ''}</p>
 	<ul class="results">${items.map((it) => {
 		if (it.hiddenInside) return `<li><div class="r locked">${icon('lock')}<span class="t">${esc(it.name)}</span><span class="p">Private section: only its name is shared</span></div></li>`;
 		if (it.type === 'dir' || it.type === 'section') return `<li><a class="r" href="${folderUrl(it.path)}">${icon(typeIcon(it.type))}<span class="t">${esc(it.name)}</span><span class="p">${it.namesOnly ? 'Private: section names only' : it.count + ' item' + (it.count === 1 ? '' : 's') + (it.mtime ? ' · ' + fmtDate(it.mtime) : '')}</span></a></li>`;
@@ -882,7 +890,7 @@ async function viewHistory(p) {
 async function viewSettings() {
 	document.title = 'Settings · dnaie_md';
 	const [prefs, tokens, src, people, inst, host, usage] = await Promise.all([
-		api('/api/v1/prefs'), me.editor ? api('/api/v1/tokens') : { tokens: [] }, me.editor ? api('/api/v1/sources') : { sources: [] },
+		api('/api/v1/prefs'), me.editor ? api('/api/v1/tokens') : { tokens: [] }, me.editor && !me.restricted ? api('/api/v1/sources').catch(() => ({ sources: [] })) : { sources: [] },
 		me.people ? api('/api/v1/people').catch(() => null) : null, me.owner && !me.hosted ? api('/api/v1/install').catch(() => null) : null,
 		me.hosted ? api('/api/hosted/me').catch(() => null) : null, me.editor ? api('/api/v1/usage').catch(() => null) : null,
 	]);
@@ -890,7 +898,7 @@ async function viewSettings() {
 	const quota = host?.quota || usage?.quota || 0, used = usage?.used ?? host?.used ?? 0;
 	const pct = quota ? Math.min(100, Math.round((used / quota) * 100)) : 0;
 	const account = me.hosted
-		? `<p class="help">Signed in with your ${esc(host?.providerName || 'dnaie.com')} account as <strong>${esc(me.name || host?.name || '')}</strong>. This workspace is yours alone.</p><div class="row"><button class="btn" id="signOut">Sign out</button></div>`
+		? `<p class="help">Signed in with your ${esc(host?.providerName || 'dnaie.com')} account as <strong>${esc(me.name || host?.name || '')}</strong>. ${host && !host.owner ? `You are a member of <strong>${esc(host.workspaceName)}</strong>, a workspace someone shared with you.` : host?.shared ? `You share <strong>${esc(host.workspaceName)}</strong> with the people under Members.` : 'This workspace is yours alone.'}</p><div class="row"><button class="btn" id="signOut">Sign out</button></div>`
 		: me.mode === 'local'
 			? `<p class="help">Signed in as <strong>${esc(me.name || me.uid)}</strong>${me.owner ? ', the owner of this install' : ''}.</p><div class="row"><button class="btn" id="signOut">Sign out</button></div>
 				<h3 class="sub-h">Change password</h3><div class="row"><input type="password" id="pwCur" placeholder="Current password" autocomplete="current-password" aria-label="Current password"><input type="password" id="pwNew" placeholder="New password (10+ characters)" autocomplete="new-password" aria-label="New password"><button class="btn" id="pwSave">Change</button></div>`
@@ -902,16 +910,18 @@ async function viewSettings() {
 		${quota ? `<div class="meter" role="meter" aria-valuemin="0" aria-valuemax="${quota}" aria-valuenow="${used}" aria-label="Storage used"><i data-pct="${pct}"></i></div><p class="help">${fmtSize(used)} of ${fmtSize(quota)} used (notes, images and their history).${pct >= 90 ? ' <strong>Nearly full:</strong> delete notes or images, or clear the history, to make room.' : ''}</p>` : ''}
 		${host?.paused ? '<p class="err">Changes are paused for a while: the server is low on storage. Your notes are safe and readable.</p>' : ''}
 		${me.editor ? '<details class="imgs" id="imgList"><summary>Images</summary><p class="muted">Loading…</p></details>' : ''}
-		<div class="row"><a class="btn" href="/api/v1/export" download>${icon('download')} Download everything (zip)</a>${me.history && me.owner ? ' <button class="btn" id="histClear">Clear history</button>' : ''}${me.hosted && host && !host.pinned ? ' <button class="btn danger" id="wsDelete">Delete workspace</button>' : ''}</div>
+		<div class="row"><a class="btn" href="/api/v1/export" download>${icon('download')} Download everything (zip)</a>${me.history && me.owner ? ' <button class="btn" id="histClear">Clear history</button>' : ''}${me.hosted && host && !host.pinned && host.owner ? ' <button class="btn danger" id="wsDelete">Delete workspace</button>' : ''}</div>
 		<p class="help">The zip holds your notes and images as plain files${me.hosted ? ', ready for any markdown app or a self-hosted dnaie_md' : ''}.${me.history && me.owner ? ' Clearing the history keeps every note as it is now and forgets older versions, which frees their space.' : ''}${me.hosted ? ` <a href="${esc(host?.terms || '/terms')}">Terms</a>${host?.privacy ? ` · <a href="${esc(host.privacy)}">Privacy</a>` : ''}.` : ''}</p></section>` : '';
 	const agents = me.hosted && host ? `<section><h2>Connect an AI agent</h2><p class="help">Claude Code (or any app that speaks MCP over HTTP) connects with one line; your browser opens, you sign in and choose what it may do.</p>
 		<div class="secret-box" id="mcpCmd">claude mcp add --transport http dnaie-notes ${esc(host.mcpUrl)}</div><div class="row"><button class="btn small" id="mcpCopy">${icon('copy')} Copy</button></div>
 		<h3 class="sub-h">Connected apps</h3>
-		${host.apps.length ? `<div class="table-wrap"><table><thead><tr><th>App</th><th>May</th><th>Last used</th><th></th></tr></thead><tbody>${host.apps.map((a) => `<tr><td>${esc(a.name)}<br><small class="muted">returns to ${esc(a.returnsTo || 'an app')} · allowed ${fmtDate(a.created)}</small></td><td>${a.scope.write ? 'Read and write' : 'Read only'}${a.scope.personal ? ' + Personal' : ''}</td><td>${a.lastUsed ? fmtDate(a.lastUsed) : 'Not yet'}</td><td><button class="btn small danger" data-unapp="${esc(a.id)}">Remove</button></td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">None yet.</p>'}</section>` : '';
+		${host.apps.length ? `<div class="table-wrap"><table><thead><tr><th>App</th><th>May</th><th>Last used</th><th></th></tr></thead><tbody>${host.apps.map((a) => `<tr><td>${esc(a.name)}<br><small class="muted">returns to ${esc(a.returnsTo || 'an app')} · allowed ${fmtDate(a.created)}</small></td><td>${a.scope.write ? 'Read and write' : 'Read only'}${a.scope.personal ? ' + Personal' : ''}${a.wsName && host.workspaces?.length > 1 ? `<br><small class="muted">in ${esc(a.wsName)}</small>` : ''}</td><td>${a.lastUsed ? fmtDate(a.lastUsed) : 'Not yet'}</td><td><button class="btn small danger" data-unapp="${esc(a.id)}">Remove</button></td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">None yet.</p>'}</section>` : '';
 	const MODE_LABEL = { hidden: 'Hidden entirely', name: 'Section name only', titles: 'File titles only', team: 'Readable by the team', public: 'Public (when public pages are on)' };
-	const theme = document.documentElement.dataset.theme || '';
+	const theme = themeCookie() ? (themeCookie() === 'light' ? 'light' : 'dark') : followsDevice() ? '' : 'dark';
 	main.innerHTML = `<div class="settings"><h1 class="page-title">Settings</h1>
 	<section><h2>Account</h2>${account}</section>
+	${host && host.workspaces?.length > 1 ? `<section><h2>Workspaces</h2><ul class="plain-list">${host.workspaces.map((w) => `<li>${esc(w.name)} <small class="muted">${w.role === 'owner' ? 'yours' : 'shared with you'}</small> ${w.id === host.workspace ? '<strong>· open now</strong>' : `<button class="btn small" data-ws="${esc(w.id)}">Open</button>`}</li>`).join('')}</ul></section>` : ''}
+	${host && host.owner && !host.pinned ? `<section><h2>Members</h2><p class="help">People who can open this workspace with their own dnaie.com or Retesseo Loop account, and what they can do in each top-level folder. You can always see and change everything.</p><div id="membersBox"><p class="muted">Loading…</p></div></section>` : ''}
 	${storage}${agents}
 	${people ? `<section><h2>People</h2><p class="help">Who else can sign in here${me.mode === 'local' ? ' (with a user name and password they choose from your invite link)' : ''}. Editors can read and edit everything except other people's Personal folders; readers see notes marked <code>team</code> or <code>public</code>.</p>
 		<div class="table-wrap"><table><thead><tr><th>Person</th><th>Access</th><th>Last signed in</th><th></th></tr></thead><tbody>
@@ -951,6 +961,8 @@ async function viewSettings() {
 		<p class="help">To change the folder or address later, edit the settings file and restart dnaie_md.</p></section>` : ''}
 	<section><h2>About</h2><p class="help">dnaie_md ${esc(VERSION.split('+')[0])}. Markdown files in a folder${me.history ? ' with git history; every save is kept' : ''}. API: <code>/api/v1/notes</code>, <code>/api/v1/search?q=</code>, <code>/api/v1/raw?path=</code>, and <a href="/llms.txt">llms.txt</a>. Code by <a href="https://dnaie.com" rel="noopener">JustSimplyDnaie</a>.</p></section>
 	</div>`;
+	$$('[data-ws]').forEach((b) => b.addEventListener('click', () => switchTo(b.dataset.ws)));
+	if ($('#membersBox')) membersSection(host);
 	$$('[data-role]').forEach((s) => s.addEventListener('change', async () => { try { await api('/api/v1/people/role', { method: 'POST', body: { uid: s.dataset.role, role: s.value } }); toast('Saved'); } catch (e) { toast(e.message); } }));
 	$$('[data-remove]').forEach((b) => b.addEventListener('click', async () => {
 		if (!(await confirmDialog('Remove this person?', 'They are signed out here straight away and cannot sign in again unless you invite them.', [{ label: 'Cancel', value: false }, { label: 'Remove', value: true, primary: true }]))) return;
@@ -1163,6 +1175,47 @@ setInterval(checkVersion, 120000);
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') checkVersion(); });
 window.addEventListener('focus', checkVersion);
 
+// ---- Workspaces (hosted): a person can own one and be a member of shared ones ----
+async function switchTo(ws) {
+	try { const r = await api('/api/hosted/switch', { method: 'POST', body: { ws } }); location.href = r.to || '/'; } catch (e) { toast(e.message); }
+}
+function workspaceSwitch(h) {
+	if (!h || !h.workspaces || h.workspaces.length < 2 || $('#wsSel')) return;
+	const box = document.createElement('div'); box.className = 'ws-switch';
+	box.innerHTML = `<select id="wsSel" aria-label="Workspace">${h.workspaces.map((w) => `<option value="${esc(w.id)}" ${w.id === h.workspace ? 'selected' : ''}>${esc(w.name)}${w.role === 'member' ? ' (shared)' : ''}</option>`).join('')}</select>`;
+	$('#sidebar')?.prepend(box);
+	$('#wsSel').addEventListener('change', (e) => switchTo(e.target.value));
+}
+const RULE_LABEL = { write: 'Read and write', read: 'Read only', hidden: 'Hidden' };
+async function membersSection(host) {
+	const box = $('#membersBox'); if (!box) return;
+	let m; try { m = await api('/api/hosted/members'); } catch (e) { box.innerHTML = `<p class="err">${esc(e.message)}</p>`; return; }
+	// A folder without its own rule follows "everything else"; the select shows what applies.
+	const sel = (uid, folder, val, label) => `<select data-mrule="${esc(uid)}" data-folder="${esc(folder)}" aria-label="${esc(label)}">${Object.entries(RULE_LABEL).map(([k, l]) => `<option value="${k}" ${val === k ? 'selected' : ''}>${l}</option>`).join('')}</select>`;
+	box.innerHTML = `${m.members.length ? m.members.map((p) => `<div class="member" data-uid="${esc(p.uid)}"><h3 class="sub-h">${esc(p.name || p.username || p.uid)} <small class="muted">${esc(p.uid)} · ${p.seen ? 'last here ' + fmtDate(p.seen) : 'not here yet'}</small></h3>
+		<div class="table-wrap"><table><thead><tr><th>Folder</th><th>They can</th></tr></thead><tbody>
+		${m.folders.map((f) => `<tr><td>${esc(f)}/</td><td>${sel(p.uid, f, p.rules.rules[f] || p.rules.def, 'Access to ' + f + ' for ' + (p.name || p.uid))}</td></tr>`).join('')}
+		<tr><td><em>Everything else</em> (new folders, notes at the top)</td><td>${sel(p.uid, '', p.rules.def, 'Access to everything else for ' + (p.name || p.uid))}</td></tr>
+		</tbody></table></div>
+		<div class="row"><button class="btn small" data-msave="${esc(p.uid)}">Save</button> <button class="btn small danger" data-mremove="${esc(p.uid)}">Remove</button></div></div>`).join('') : '<p class="muted">Nobody else yet.</p>'}
+		<h3 class="sub-h">Add someone</h3><div class="row"><input type="text" id="mAcct" class="grow" placeholder="Their dnaie_md user name, email or account ID (like https://example.com#12)" aria-label="Account"><button class="btn primary" id="mAdd">Add</button></div>
+		<p class="help">They join with read-only access to everything; then choose per folder. Hidden folders do not exist for them: not in the file list, search, links, history, exports or their AI agents.</p>`;
+	$$('[data-msave]', box).forEach((b) => b.addEventListener('click', async () => {
+		const uid = b.dataset.msave, rules = { rules: {}, def: 'read' };
+		$$(`select[data-mrule="${CSS.escape(uid)}"]`, box).forEach((x) => { if (x.dataset.folder) rules.rules[x.dataset.folder] = x.value; else rules.def = x.value; });
+		const own = {}; for (const [k, v] of Object.entries(rules.rules)) if (v !== rules.def) own[k] = v;
+		rules.rules = own;
+		try { await api('/api/hosted/members/rules', { method: 'POST', body: { uid, rules } }); toast('Saved'); } catch (e) { toast(e.message); }
+	}));
+	$$('[data-mremove]', box).forEach((b) => b.addEventListener('click', async () => {
+		if (!(await confirmDialog('Remove this person?', 'They lose access to this workspace straight away, and so do their agents and apps here.', [{ label: 'Cancel', value: false }, { label: 'Remove', value: true, primary: true }]))) return;
+		try { await api('/api/hosted/members/remove', { method: 'POST', body: { uid: b.dataset.mremove } }); toast('Removed'); membersSection(host); } catch (e) { toast(e.message); }
+	}));
+	$('#mAdd', box).addEventListener('click', async () => {
+		try { await api('/api/hosted/members/add', { method: 'POST', body: { account: $('#mAcct', box).value.trim() } }); toast('Added'); membersSection(host); } catch (e) { toast(e.message); }
+	});
+}
+
 // ---- Start ----
 (async function start() {
 	try { me = await api('/api/v1/me'); } catch (e) { if (e.message !== 'Signed out') main.innerHTML = `<p class="err">${esc(e.message)}</p>`; return; }
@@ -1174,6 +1227,7 @@ window.addEventListener('focus', checkVersion);
 	}
 	renderSide();
 	render();
+	if (me.hosted) api('/api/hosted/me').then(workspaceSwitch).catch(() => {});
 	if (new URLSearchParams(location.search).get('welcome')) { history.replaceState(null, '', location.pathname); toast('All set. This install is yours.'); }
 	checkVersion();
 })();

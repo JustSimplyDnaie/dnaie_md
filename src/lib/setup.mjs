@@ -56,7 +56,7 @@ function countNotes(dir, max = 5000) {
 }
 
 function layout(title, body, base) {
-	return `<!doctype html><html lang="en-GB"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${esc(title)}</title><meta name="robots" content="noindex,nofollow"><link rel="stylesheet" href="/static/app.css?v=${base}"><link rel="icon" href="/static/md-favicon.svg?v=${base}" type="image/svg+xml"><link rel="icon" href="/static/md-favicon-32.png?v=${base}" sizes="32x32" type="image/png"></head><body class="plainpage"><main class="card-page setup"><a class="brand" href="/setup" aria-label="dnaie_md setup">${lockup(26)}</a>${body}</main></body></html>`;
+	return `<!doctype html><html lang="en-GB"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${esc(title)}</title><meta name="robots" content="noindex,nofollow"><link rel="stylesheet" href="/static/app.css?v=${base}"><link rel="stylesheet" href="/static/dnaie-theme.css?v=${base}"><link rel="icon" href="/static/md-favicon.svg?v=${base}" type="image/svg+xml"><link rel="icon" href="/static/md-favicon-32.png?v=${base}" sizes="32x32" type="image/png"></head><body class="plainpage"><main class="card-page setup"><a class="brand" href="/setup" aria-label="dnaie_md setup">${lockup(26)}</a>${body}</main></body></html>`;
 }
 
 export function page(req, res, { send, build, error = '', values = null }) {

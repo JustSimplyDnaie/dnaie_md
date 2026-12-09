@@ -55,11 +55,19 @@ environment variables. Keep the token file readable only by you (`chmod 600`, or
 
 ## Tools
 
+Every tool takes an optional `workspace` (hosted: a token can reach more than one workspace; `NOTES_WORKSPACE` sets the
+default for the stdio server). Answers only ever contain what the token may see.
+
 | Tool | What it does |
 |---|---|
-| `search` | full-text search with snippets |
+| `find` | resolve a name to notes by alias, title or file name ("Shield" → the Shield overview) |
+| `project` | a project in one call: its `_index` note plus every note in its folder with a one-line description; empty name lists projects |
+| `search` | full-text search and/or front-matter filters (`project`, `area`, `status`, `tag`), plus title/alias matches |
 | `get` | one note: markdown, tags, backlinks, hash |
-| `list`, `recent`, `backlinks` | browse |
+| `list`, `recent`, `backlinks`, `outgoing`, `tags` | browse; `outgoing` also lists `[[links]]` to notes that don't exist |
+| `random` | a random note |
+| `daily` | the daily note for a date (`create: true` makes it from the template, with write access) |
+| `workspaces` | the workspaces this connection reaches |
 | `about` | what this token can read and write |
 | `write` | create or replace a note (only with a write scope; pass `base_hash` from `get` when editing) |
 | `append` | add text to the end of a note, creating it if needed (only with a write scope) |

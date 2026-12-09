@@ -107,10 +107,20 @@ export async function head() {
 
 const REV = /^[0-9a-f]{7,40}$/;
 
-export async function log(p, limit = 50) {
+/** History of one note (follows moves). paths: also where the note was at each version ({ status, path, from }). */
+export async function log(p, limit = 50, { paths = false } = {}) {
 	if (!enabled()) return [];
-	const out = await git(['log', '--follow', `-n${Math.min(200, limit)}`, '--format=%H%x09%an%x09%at%x09%s', '--', p], { allowFail: true });
-	return out.split('\n').filter(Boolean).map((l) => { const [rev, author, at, subject] = l.split('\t'); return { rev, author, at: Number(at) * 1000, subject }; });
+	const out = await git(['log', '--follow', `-n${Math.min(200, limit)}`, '--format=%x1e%H%x09%an%x09%at%x09%s', ...(paths ? ['--name-status', '-M'] : []), '--', p], { allowFail: true });
+	return out.split('\x1e').filter((r) => r.trim()).map((rec) => {
+		const lines = rec.split('\n');
+		const [rev, author, at, subject] = lines[0].split('\t');
+		const o = { rev, author, at: Number(at) * 1000, subject };
+		if (paths) {
+			const st = lines.slice(1).find((l) => /^[ACDMRT]\d*\t/.test(l));
+			if (st) { const f = st.split('\t'); o.status = f[0][0]; o.path = f[f.length - 1]; if (o.status === 'R' || o.status === 'C') o.from = f[1]; }
+		}
+		return o;
+	});
 }
 
 export async function diff(p, rev) {

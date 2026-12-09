@@ -6,7 +6,7 @@ import path from 'node:path';
 import { VAULT, config } from './config.mjs';
 import { open, tx } from './db.mjs';
 import { sha256 } from './util.mjs';
-import { splitFrontMatter, fmTags, inlineTags, wikiTargets, mdLinkTargets, firstHeading, fmLinkTargets, fmAliases, stripComments } from './markdown.mjs';
+import { splitFrontMatter, fmTags, inlineTags, wikiTargets, mdLinkTargets, mdAttachTargets, firstHeading, fmLinkTargets, fmAliases, stripComments } from './markdown.mjs';
 import { isMarkdown, isTextDoc, MAX_TEXT } from './rules.mjs';
 
 // In-memory copy of the entries table: path -> entry (fm/tags/meta parsed).
@@ -23,8 +23,8 @@ export const gen = () => generation;
 export const all = () => entries;
 export const get = (p) => entries.get(p);
 
-// Bump when what the indexer extracts changes, so every file is read again once (3: aliases, links in front-matter, comments).
-const INDEX_FORMAT = '3';
+// Bump when what the indexer extracts changes, so every file is read again once (3: aliases, links in front-matter, comments; 4: attachment links).
+const INDEX_FORMAT = '4';
 function load() {
 	if (entries.size) return;
 	const db = open();
@@ -106,7 +106,7 @@ export function update() {
 		changed.push({
 			path: rel, kind: md ? 'note' : 'text', is_dir: false, title: titleFor(rel, fm, body), size: st.size, mtime: Math.round(st.mtimeMs),
 			hash: sha256(text).slice(0, 16), fm, tags, origin: origins.get(rel) || (typeof fm.origin === 'string' ? fm.origin : ''), meta, body,
-			links: md ? (() => { const b = stripComments(body); return [...wikiTargets(b).map((raw) => ({ raw, kind: 'wiki' })), ...mdLinkTargets(b).map((raw) => ({ raw, kind: 'md' })), ...fmLinkTargets(fm).map((raw) => ({ raw, kind: 'wiki' }))]; })() : [],
+			links: md ? (() => { const b = stripComments(body); return [...wikiTargets(b).map((raw) => ({ raw, kind: 'wiki' })), ...mdLinkTargets(b).map((raw) => ({ raw, kind: 'md' })), ...fmLinkTargets(fm).map((raw) => ({ raw, kind: 'wiki' })), ...mdAttachTargets(b).map((raw) => ({ raw, kind: 'img' }))]; })() : [],
 		});
 	}
 
@@ -124,7 +124,7 @@ export function update() {
 	}
 
 	const removed = [...entries.keys()].filter((p) => !seen.has(p));
-	if (!changed.length && !removed.length) return 0;
+	if (!changed.length && !removed.length) { computeAttachRefs(); return 0; }
 
 	tx(() => {
 		const delE = db.prepare('DELETE FROM entries WHERE path = ?');
@@ -147,6 +147,7 @@ export function update() {
 		}
 	});
 	resolveAll();
+	computeAttachRefs();
 	generation++;
 	return changed.length + removed.length;
 }
@@ -221,8 +222,23 @@ function resolveAll() {
 	const db = open();
 	const rows = db.prepare('SELECT rowid, src, raw, kind FROM links').all();
 	const upd = db.prepare('UPDATE links SET dst = ? WHERE rowid = ?');
-	tx(() => { for (const r of rows) upd.run(r.kind === 'md' ? resolveRel(r.raw, r.src) : resolveWiki(r.raw, r.src), r.rowid); });
+	tx(() => { for (const r of rows) upd.run(r.kind === 'md' ? resolveRel(r.raw, r.src) : r.kind === 'img' ? null : resolveWiki(r.raw, r.src), r.rowid); });
 }
+
+// Which notes refer to each attachment (![[x.png]], [[x.pdf]], ![](rel/x.png)): attachment path -> Set of note paths.
+// Rebuilt on every scan, so a picture uploaded after the note that names it is covered at once.
+const attachRefs = new Map();
+const NO_REFS = new Set();
+function computeAttachRefs() {
+	attachRefs.clear();
+	for (const r of open().prepare('SELECT src, raw, kind FROM links WHERE dst IS NULL').iterate()) {
+		const p = r.kind === 'img' ? resolveImage(r.raw, r.src, false, ATTACH_EXT) : r.kind === 'wiki' ? resolveImage(r.raw, r.src, true, ATTACH_EXT) : null;
+		if (!p) continue;
+		if (!attachRefs.has(p)) attachRefs.set(p, new Set());
+		attachRefs.get(p).add(r.src);
+	}
+}
+export const attachmentRefs = (p) => attachRefs.get(p) || NO_REFS;
 
 export function backlinkRows(p) {
 	return open().prepare('SELECT DISTINCT src FROM links WHERE dst = ? AND src != ?').all(p, p).map((r) => r.src);

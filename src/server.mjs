@@ -32,7 +32,7 @@ const PUBLIC_DIR = path.join(APP_DIR, 'public');
 const SHELL = fs.readFileSync(path.join(PUBLIC_DIR, 'shell.html'), 'utf8');
 // Asset URLs carry a hash of the files, so a redeploy of the same version never serves stale cached code;
 // the "updated" pop-up compares the same string.
-const BUILD = sha256(['shell.html', 'app.js', 'app.css', 'icons.svg', 'md-favicon.svg', 'manifest.webmanifest'].map((f) => fs.readFileSync(path.join(PUBLIC_DIR, f), 'utf8')).join('\0')).slice(0, 10);
+const BUILD = sha256(['shell.html', 'app.js', 'app.css', 'dnaie-theme.css', 'icons.svg', 'md-favicon.svg', 'manifest.webmanifest'].map((f) => fs.readFileSync(path.join(PUBLIC_DIR, f), 'utf8')).join('\0')).slice(0, 10);
 const UI_VERSION = `${VERSION}+${BUILD}`;
 
 const csp = () => {
@@ -56,7 +56,7 @@ function baseHeaders(res, { indexable = false } = {}) {
 
 // ---- Visibility helpers ----
 let cache = new Map();
-function viewerKey(v) { return `${v.kind}|${v.uid}|${v.tokenId || ''}|${v.editor}|${v.team}`; }
+function viewerKey(v) { return `${v.kind}|${v.uid}|${v.tokenId || ''}|${v.editor}|${v.team}|${v.ruleSets?.length ? JSON.stringify(v.ruleSets) : ''}`; }
 let accessGen = 0;
 export function bumpAccess() { accessGen++; cache = new Map(); }
 /** All entries the viewer can at least see the name of: [{ e, L }]. Cached per index generation. */
@@ -71,6 +71,17 @@ function visible(v) {
 	return r;
 }
 function levelOf(p, v) { return A.level(idx.get(p), v); }
+/** Access to an attachment (image, audio, video, PDF). Its folder decides; in a shared workspace an attachment that a
+ *  note hidden from the viewer refers to is hidden too, whoever else refers to it (so it can't be reached by linking it). */
+function attachmentLevel(p, v) {
+	const L = A.level({ path: p, kind: 'file', is_dir: false, fm: {} }, v);
+	if (L < A.READ || !A.restricted(v)) return L;
+	for (const src of idx.attachmentRefs(p)) if (levelOf(src, v) < A.READ) return A.NONE;
+	return L;
+}
+/** Hidden from the viewer by a folder rule or access setting, outside Personal zones: such targets look exactly like
+ *  links to notes that don't exist (no title, no stub). Personal zones keep their own stub/hidden choice. */
+const looksMissing = (p) => !A.zoneOf(p);
 
 function entryOut(e, L) {
 	const o = { path: e.path, title: e.title, kind: e.kind, size: e.size, mtime: e.mtime };
@@ -99,7 +110,7 @@ function embedNote(v, target, heading, envIn) {
 	if (!e || (e.kind !== 'note' && e.kind !== 'text')) return null;
 	const L = A.level(e, v);
 	const part = String(heading || '').split('#').map((x) => x.trim()).filter(Boolean);
-	if (L < A.TITLE) return A.zoneOf(p) && A.personalLinkMode(p) === 'stub' ? '<div class="embed embed-stub" role="note">A private note is embedded here.</div>' : '';
+	if (L < A.TITLE) return looksMissing(p) ? null : A.personalLinkMode(p) === 'stub' ? '<div class="embed embed-stub" role="note">A private note is embedded here.</div>' : '';
 	const head = `<a class="embed-head" href="/n/${esc(encPath(p))}${part.length && anchorFor(heading) ? '#' + esc(anchorFor(heading)) : ''}" data-path="${esc(p)}">${esc(e.title)}${part.length ? ' › ' + esc(part.join(' › ')) : ''}</a>`;
 	if (L === A.TITLE) return `<div class="embed embed-stub">${head}<p class="muted">Only the title is shared.</p></div>`;
 	const stack = envIn.embedStack || [envIn.fromPath];
@@ -118,7 +129,7 @@ const AUDIO = /\.(mp3|m4a|ogg|oga|wav|flac)$/i, VIDEO = /\.(webm|mp4|m4v|mov|ogv
 function mediaEmbed(v, target, heading, fromPath) {
 	const p = idx.resolveMedia(target, fromPath);
 	if (!p) return null;
-	if (A.level({ path: p, kind: 'file', is_dir: false, fm: {} }, v) < A.READ) return '<span class="img-ph">Attachment: private</span>';
+	if (attachmentLevel(p, v) < A.READ) return looksMissing(p) ? null : '<span class="img-ph">Attachment: private</span>';
 	const src = '/file/' + esc(encPath(p)), name = esc(p.split('/').pop());
 	if (AUDIO.test(p)) return `<audio class="vault-media" controls preload="metadata" src="${src}" aria-label="${name}"></audio>`;
 	if (VIDEO.test(p)) return `<video class="vault-media" controls preload="metadata" playsinline src="${src}" aria-label="${name}"></video>`;
@@ -131,7 +142,7 @@ function linkEnv(v, fromPath) {
 		const L = levelOf(p, v);
 		if (L >= A.TITLE) return { path: p };
 		if (A.zoneOf(p)) return { hidden: true, mode: A.personalLinkMode(p) };
-		return { hidden: true, mode: 'hidden' };
+		return null;
 	};
 	return {
 		fromPath,
@@ -140,7 +151,8 @@ function linkEnv(v, fromPath) {
 		image: (t, from, embed) => {
 			const p = idx.resolveImage(t, from, embed);
 			if (!p) return null;
-			return A.level({ path: p, kind: 'file', is_dir: false, fm: {} }, v) >= A.READ ? { src: '/file/' + p.split('/').map(encodeURIComponent).join('/') } : { hidden: true };
+			if (attachmentLevel(p, v) >= A.READ) return { src: '/file/' + p.split('/').map(encodeURIComponent).join('/') };
+			return looksMissing(p) ? null : { hidden: true };
 		},
 		embed: (t, heading, env) => embedNote(v, t, heading, env),
 		media: (t, heading) => mediaEmbed(v, t, heading, fromPath),
@@ -157,7 +169,12 @@ function wikiNameFor(p, from) {
 	return n ? mdExt(p) : mdExt(p.split('/').pop());
 }
 const relHref = (fromFile, toFile) => { let r = path.posix.relative(path.posix.dirname(fromFile), toFile); return r.split('/').map((x) => encodeURIComponent(x)).join('/'); };
-function rewriteLinks(text, src, srcNew, from, to, newName) {
+/** Would writing a link to `to` into note src show a member something they can't see? */
+function leaksTo(src, to) {
+	for (const m of A.restrictedMembers()) if (levelOf(src, m) >= A.TITLE && A.folderCap(m, to) === A.NONE) return true;
+	return false;
+}
+function rewriteLinks(text, src, srcNew, from, to, newName, wikiOnly = false) {
 	const lines = text.split('\n'); const code = codeMask(lines); let n = 0;
 	const out = lines.map((line, i) => {
 		if (code[i]) return line;
@@ -165,7 +182,7 @@ function rewriteLinks(text, src, srcNew, from, to, newName) {
 			if (!target.trim() || idx.resolveWiki(target.trim(), src) !== from) return all;
 			n++; return `${bang}[[${newName}${hash}${alias}]]`;
 		});
-		l = l.replace(/(?<!!)(\[[^\]\n]*\]\()(<?)([^)\s>]+)(>?)((?:\s+"[^"]*")?\))/g, (all, pre, lt, href, gt, post) => {
+		if (!wikiOnly) l = l.replace(/(?<!!)(\[[^\]\n]*\]\()(<?)([^)\s>]+)(>?)((?:\s+"[^"]*")?\))/g, (all, pre, lt, href, gt, post) => {
 			if (/^[a-z][a-z0-9+.-]*:/i.test(href) || href.startsWith('#') || href.startsWith('/')) return all;
 			const [h, frag] = href.split('#');
 			if (idx.resolveRel(h, src) === from) { n++; return pre + lt + relHref(srcNew, to) + (frag !== undefined ? '#' + frag : '') + gt + post; }
@@ -185,9 +202,12 @@ function planLinkRewrites(from, to, v) {
 		const e = idx.get(src); if (!e || e.kind !== 'note') continue;
 		const L = A.level(e, v);
 		let text; try { text = readVault(src); } catch { continue; }
-		const r = rewriteLinks(text, src, src === from ? to : src, from, to, newName);
+		// Into a folder some readers of src can't see: keep the bare name (never the hidden path) and leave relative links alone.
+		const hiddenTarget = src !== from && leaksTo(src, to);
+		const r = hiddenTarget ? rewriteLinks(text, src, src, from, to, mdExt(to.split('/').pop()), true) : rewriteLinks(text, src, src === from ? to : src, from, to, newName);
 		if (!r.n) continue;
-		if (L < A.WRITE) { if (L >= A.TITLE) notUpdated.push({ path: src, title: e.title, reason: A.isReadOnlyArea(src) ? 'read-only copy' : 'you cannot edit it' }); else hidden++; continue; }
+		// Notes hidden from the mover are neither changed nor counted (a count would show that they exist), except Personal-zone stubs.
+		if (L < A.WRITE) { if (L >= A.TITLE) notUpdated.push({ path: src, title: e.title, reason: A.isReadOnlyArea(src) ? 'read-only copy' : 'you cannot edit it' }); else if (A.zoneOf(src) && A.personalLinkMode(src) === 'stub') hidden++; continue; }
 		writes.push({ path: src, text: r.text });
 		if (src !== from) updated.push(src);
 	}
@@ -347,6 +367,109 @@ function search(q, v, { limit = 20, offset = 0, prefix = '', sort = '' } = {}) {
 	}
 	if (SORTS[sort]) res.sort((a, b) => SORTS[sort]({ e: { ...a, title: a.title } }, { e: { ...b, title: b.title } }));
 	return { q, total: res.length, results: res.slice(offset, offset + limit) };
+}
+
+// ---- Lookups for agents: front-matter filters, aliases, projects (every answer goes through A.level) ----
+const lc = (x) => String(x ?? '').trim().toLowerCase();
+const fmList = (x) => (Array.isArray(x) ? x : x == null || x === '' ? [] : [x]).map(lc);
+const slugEq = (a, b) => lc(a).replace(/[\s_]+/g, '-') === lc(b).replace(/[\s_]+/g, '-');
+function metaFilters(q) {
+	const f = {}; let any = false;
+	for (const k of ['project', 'area', 'status', 'tag']) { const x = lc(q.get(k)); if (x) { f[k] = x; any = true; } }
+	return any ? f : null;
+}
+/** Does a readable entry match the front-matter filters? (tag also matches nested tags: client matches client/kedi) */
+function fmMatch(e, f) {
+	if (!f) return true;
+	for (const k of ['project', 'area', 'status']) if (f[k] && !fmList(e.fm?.[k]).some((x) => slugEq(x, f[k]))) return false;
+	if (f.tag) { const t = f.tag.replace(/^#/, ''); if (!(e.tags || []).some((x) => lc(x) === t || lc(x).startsWith(t + '/'))) return false; }
+	return true;
+}
+/** One line about a note: front-matter description/summary, else its first paragraph (no headings, no "Source:" line). */
+function describe(e) {
+	const d = e.fm?.description || e.fm?.summary;
+	if (typeof d === 'string' && d.trim()) return redact(d.trim().slice(0, 240)).text;
+	let text; try { text = readVault(e.path); } catch { return ''; }
+	const lines = stripComments(splitFrontMatter(text).body).split('\n'); const code = codeMask(lines);
+	for (let i = 0; i < lines.length; i++) {
+		const l = lines[i].trim();
+		if (code[i] || !l || /^(#|---|\||>\s*\[!|!\[|source:|sources:)/i.test(l)) continue;
+		const plain = l.replace(/^[-*+]\s+|^\d+[.)]\s+/, '').replace(/!?\[\[([^\]|]*)\|([^\]]*)\]\]/g, '$2').replace(/!?\[\[([^\]]*)\]\]/g, '$1').replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/[*_`]{1,3}/g, '');
+		return redact(plain.length > 220 ? plain.slice(0, 219) + '…' : plain).text;
+	}
+	return '';
+}
+function metaOut(e, L, extra = {}) {
+	const o = entryOut(e, L);
+	if (L >= A.READ) {
+		for (const k of ['project', 'area', 'status']) if (e.fm?.[k] != null && e.fm[k] !== '') o[k] = Array.isArray(e.fm[k]) ? e.fm[k].map(String) : String(e.fm[k]);
+		const up = e.fm?.updated; if (up) o.updated = up instanceof Date ? up.toISOString().slice(0, 10) : String(up).slice(0, 25);
+		const al = fmAliases(e.fm); if (al.length) o.aliases = al.slice(0, 12);
+		o.description = describe(e);
+	}
+	return { ...o, ...extra };
+}
+/** Notes whose alias, title or file name is q (exact first, then starting with q). */
+function findNotes(q, v, { limit = 10, filters = null } = {}) {
+	const s = lc(q); if (!s) return [];
+	const out = [];
+	for (const { e, L } of visible(v)) {
+		if (L < A.TITLE || e.is_dir || (e.kind !== 'note' && e.kind !== 'text')) continue;
+		if (filters && (L < A.READ || !fmMatch(e, filters))) continue;
+		const name = lc(mdExt(e.path.split('/').pop())), title = lc(e.title);
+		let score = 0, how = '', alias = '';
+		if (title === s || name === s) { score = 100; how = 'title'; }
+		if (L >= A.READ) for (const a of fmAliases(e.fm)) { const la = lc(a); if (la === s && score < 95) { score = 95; how = 'alias'; alias = a; } else if (la.startsWith(s) && score < 40) { score = 40; how = 'alias'; alias = a; } }
+		if (!score && (title.startsWith(s) || name.startsWith(s))) { score = 30; how = 'title'; }
+		if (!score && L >= A.READ && fmList(e.fm?.project).some((x) => slugEq(x, s))) { score = 20; how = 'project'; }
+		if (!score) continue;
+		if (/(^|\/)_index\.md$/i.test(e.path)) score += 5;
+		out.push({ score, e, L, how, alias });
+	}
+	return out.sort((a, b) => b.score - a.score || a.e.path.length - b.e.path.length).slice(0, limit).map(({ e, L, how, alias }) => metaOut(e, L, { match: how, ...(alias ? { alias } : {}) }));
+}
+function metaSearch(q, v, f, { limit, offset, prefix, sort }) {
+	let rows;
+	if (String(q).trim()) {
+		const r = search(q, v, { limit: 1000, offset: 0, prefix, sort });
+		if (r.error) return r;
+		rows = r.results.map((o) => ({ o, e: idx.get(o.path) })).filter(({ e }) => e && (!f || (A.level(e, v) >= A.READ && fmMatch(e, f))));
+	} else {
+		rows = visible(v).filter(({ e, L }) => L >= A.READ && e.kind === 'note' && (!prefix || e.path.startsWith(prefix + '/')) && fmMatch(e, f))
+			.sort((a, b) => (SORTS[sort] || SORTS.modified)(a, b)).map(({ e, L }) => ({ o: entryOut(e, L), e }));
+	}
+	const results = rows.slice(offset, offset + limit).map(({ o, e }) => { const m = metaOut(e, A.level(e, v)); if (o.snippet) m.snippet = o.snippet; return m; });
+	return { q, total: rows.length, filters: f || undefined, results, matches: String(q).trim() ? findNotes(q, v, { limit: 5, filters: f }) : [] };
+}
+/** A project: its _index note and the notes in its folder, found by folder name or path, project: value or alias. */
+function projectLookup(name, v) {
+	const indexes = visible(v).filter(({ e, L }) => L >= A.READ && e.kind === 'note' && /(^|\/)_index\.md$/i.test(e.path));
+	const list = () => indexes.map(({ e, L }) => metaOut(e, L)).sort((a, b) => a.path.localeCompare(b.path));
+	const s = lc(name).replace(/\/+$/, '');
+	if (!s) return { projects: list() };
+	const dirOf = (p) => p.split('/').slice(0, -1).join('/');
+	const score = ({ e }) => {
+		const d = lc(dirOf(e.path));
+		if (d === s) return 100;
+		if (d.split('/').pop() === s) return 90;
+		if (fmList(e.fm?.project).some((x) => slugEq(x, s))) return 80;
+		if (fmAliases(e.fm).some((a) => lc(a) === s)) return 70;
+		if (lc(e.title) === s) return 60;
+		if (d.split('/').pop().startsWith(s)) return 20;
+		return 0;
+	};
+	const hit = indexes.map((x) => ({ x, sc: score(x) })).filter((y) => y.sc).sort((a, b) => b.sc - a.sc || a.x.e.path.length - b.x.e.path.length)[0];
+	if (!hit) return { error: `No project called "${name}"`, projects: list() };
+	const ie = hit.x.e, dir = dirOf(ie.path);
+	const notes = [], folders = new Set();
+	for (const { e, L } of visible(v)) {
+		if (e.path === ie.path || !(dir ? e.path.startsWith(dir + '/') : true) || L < A.TITLE || e.is_dir) continue;
+		const rest = dir ? e.path.slice(dir.length + 1) : e.path;
+		if (rest.includes('/')) { folders.add(rest.split('/')[0]); if (!/(^|\/)_index\.md$/i.test(rest) || rest.split('/').length > 2) continue; }
+		if (e.kind === 'note' || e.kind === 'text') notes.push(metaOut(e, L));
+	}
+	let markdown = ''; try { markdown = readVault(ie.path); } catch { /* gone */ }
+	return { project: metaOut(ie, A.level(ie, v)), folder: dir, markdown, notes: notes.sort((a, b) => a.path.localeCompare(b.path)), folders: [...folders].sort() };
 }
 
 function switcher(q, v, limit = 30) {
@@ -529,6 +652,10 @@ function checkWritableAny(p, v) {
 	if (A.isReadOnlyArea(p)) throw httpError(403, 'This folder holds copies from elsewhere; edit them at their source');
 	const parts = p.split('/');
 	if (parts.some((s) => s.startsWith('.') || s.length > 120)) throw httpError(400, 'Folder and file names cannot start with a dot');
+	// Folder rules come first and never look at what exists, so a refusal says nothing about hidden notes.
+	const cap = A.folderCap(v, p);
+	if (cap === A.NONE) throw httpError(403, 'You cannot create notes here');
+	if (cap < A.WRITE) throw httpError(403, idx.get(p) ? 'You cannot edit this note' : 'You cannot create notes here');
 	const e = idx.get(p);
 	if (e) { if (A.level(e, v) < A.WRITE) throw httpError(403, 'You cannot edit this note'); return; }
 	if (v.kind === 'token') { if (!A.tokenCanWrite(v, p)) throw httpError(403, 'This token cannot write there'); return; }
@@ -624,7 +751,7 @@ async function importItems(body, v) {
 // ---- HTTP ----
 function themeAttr(req) {
 	const t = cookies(req).dnaie_theme || '';
-	return t === 'light' ? 'light' : (t === 'dark' || t === 'amoled') ? 'dark' : '';
+	return t === 'light' ? 'light' : 'dark'; // dark unless chosen otherwise (app.js honours "Follow this device")
 }
 function shell(req, res, v, status = 200) {
 	const html = SHELL.replaceAll('{{VERSION}}', UI_VERSION).replaceAll('{{BUILD}}', BUILD).replace('{{THEME}}', themeAttr(req)).replaceAll('{{SITE}}', esc(config().siteName)).replace('{{LOCKUP}}', lockup(26)).replace('{{MARK}}', mark(28))
@@ -634,7 +761,7 @@ function shell(req, res, v, status = 200) {
 }
 function page(res, status, title, bodyHtml) {
 	baseHeaders(res);
-	const html = `<!doctype html><html lang="en-GB"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${esc(title)}</title><meta name="robots" content="noindex,nofollow"><link rel="stylesheet" href="/static/app.css?v=${BUILD}"><link rel="icon" href="/static/md-favicon.svg?v=${BUILD}" type="image/svg+xml"><link rel="icon" href="/static/md-favicon-32.png?v=${BUILD}" sizes="32x32" type="image/png"></head><body class="plainpage"><main class="card-page"><a class="brand" href="/" aria-label="dnaie_md home">${lockup(26)}</a>${bodyHtml}</main></body></html>`;
+	const html = `<!doctype html><html lang="en-GB"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${esc(title)}</title><meta name="robots" content="noindex,nofollow"><link rel="stylesheet" href="/static/app.css?v=${BUILD}"><link rel="stylesheet" href="/static/dnaie-theme.css?v=${BUILD}"><link rel="icon" href="/static/md-favicon.svg?v=${BUILD}" type="image/svg+xml"><link rel="icon" href="/static/md-favicon-32.png?v=${BUILD}" sizes="32x32" type="image/png"></head><body class="plainpage"><main class="card-page"><a class="brand" href="/" aria-label="dnaie_md home">${lockup(26)}</a>${bodyHtml}</main></body></html>`;
 	send(res, status, html, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store, no-transform' });
 }
 
@@ -685,7 +812,7 @@ const IMG_TYPES = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/j
  *  (206) let audio and video seek. */
 function serveVaultImage(req, res, v, rel) {
 	let p; try { p = cleanPath(decodeURIComponent(rel)); } catch { p = null; }
-	if (!p || !idx.isAttachment(p) || A.level({ path: p, kind: 'file', is_dir: false, fm: {} }, v) < A.READ) { baseHeaders(res); return send(res, 404, 'Not found'); }
+	if (!p || !idx.isAttachment(p) || attachmentLevel(p, v) < A.READ) { baseHeaders(res); return send(res, 404, 'Not found'); }
 	const f = vaultFile(p);
 	let st; try { st = f && fs.statSync(f); } catch { st = null; }
 	if (!st || !st.isFile() || st.size > 200 * 1024 * 1024) { baseHeaders(res); return send(res, 404, 'Not found'); }
@@ -727,7 +854,7 @@ async function api(req, res, url, ctx) {
 	const publicMode = !v.allowed && v.kind === 'anon' && config().public.enabled;
 	if (!v.allowed && !publicMode) return json(res, session ? 403 : 401, { error: session ? 'Your account does not have access yet' : 'Sign in first', login: '/auth/login' });
 	// Tokens may write only through these, and only with a write scope (checked per path in saveNote).
-	const tokenWrite = !!token && ['/api/v1/note', '/api/v1/note/append'].includes(p0) && (token.scopes.write || []).length > 0;
+	const tokenWrite = !!token && ['/api/v1/note', '/api/v1/note/append', '/api/v1/daily'].includes(p0) && (token.scopes.write || []).length > 0;
 	if (token && method !== 'GET' && method !== 'HEAD' && p0 !== '/api/v1/import' && !tokenWrite) return json(res, 405, { error: 'This token is read-only' });
 	const write = method !== 'GET' && method !== 'HEAD';
 	if (write && p0 !== '/api/v1/import') {
@@ -745,13 +872,14 @@ async function api(req, res, url, ctx) {
 	case 'GET /api/v1/me': {
 		const c = config();
 		const oidc = mode === 'oidc';
+		const lim = A.restricted(v) ? 0 : quota.limit();
 		return json(res, 200, { kind: v.kind, uid: v.uid, name: v.name || '', editor: v.editor, team: v.team, csrf: session?.csrf, version: VERSION, personalRoots: ownZones(v.uid), owner: !!v.owner || v.kind === 'local',
-			mode, hosted: mode === 'hosted', workspace: WORKSPACE, people: (mode === 'local' || oidc) && !!v.owner, quota: quota.limit(), used: quota.limit() ? quota.usage() : 0,
+			mode, hosted: mode === 'hosted', workspace: WORKSPACE, people: (mode === 'local' || oidc) && !!v.owner, quota: lim, used: lim ? quota.usage() : 0, restricted: A.restricted(v), readOnlyRules: A.readOnlyRuleFolders(v),
 			exposed: mode === 'none' && (!!(req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for']) || (!isLoopback(req) && INSTALL !== 'docker')), uploads: true, export: !!session && v.editor,
 			publicEnabled: !!c.public.enabled, issuer: oidc ? c.oidc.issuer : '', siteName: c.siteName, description: c.description, history: gitv.enabled(), hubSync: oidc && !!c.hubSync && !auth.isPublicClient(),
 			hubLogout: oidc && !auth.isPublicClient(), cookieDomain: c.themeCookieDomain || '', appsUrl: oidc && auth.isPublicClient() ? `${c.oidc.issuer}/wp-login.php?action=dnaie_account&tab=apps` : '', readOnlyFolders: c.readOnlyFolders || [] });
 	}
-	case 'GET /api/v1/usage': return json(res, 200, { quota: quota.limit(), used: quota.usage(true) });
+	case 'GET /api/v1/usage': if (A.restricted(v)) return notFound(); return json(res, 200, { quota: quota.limit(), used: quota.usage(true) });
 	case 'POST /api/v1/upload': {
 		if (token || !session) throw httpError(403, 'Uploads need a signed-in person');
 		const cu = config().uploads || {};
@@ -765,8 +893,13 @@ async function api(req, res, url, ctx) {
 		const noteDir = path.posix.dirname(cleanPath(String(q.get('note') || '')) || 'x');
 		if (obs === '/' ) obs = '';
 		else if (obs.startsWith('./')) obs = path.posix.normalize((noteDir === '.' ? '' : noteDir + '/') + obs.slice(2)).replace(/^\.$/, '');
-		const dir = cleanPath(String(q.get('dir') ?? (obs || cu.folder || 'Attachments')));
+		// Shared workspaces: attachments go into the note's own top folder (Projects/Attachments), so a picture in a
+		// folder some members can't see never lands in a folder they can.
+		const top = noteDir !== '.' ? noteDir.split('/')[0] : '';
+		const fallback = top && A.restrictedMembers().length ? top + '/' + (cu.folder || 'Attachments') : (cu.folder || 'Attachments');
+		const dir = cleanPath(String(q.get('dir') ?? (obs || fallback)));
 		if (dir === null || dir.split('/').some((s) => s.startsWith('.') || s.length > 120)) throw httpError(400, 'bad folder');
+		if (A.folderCap(v, (dir ? dir + '/' : '') + 'file.' + ext) < A.WRITE) throw httpError(403, 'You cannot create notes here');
 		const body = await readRaw(req, max);
 		if (!body.length) throw httpError(400, 'The file is empty');
 		const MAGIC = { png: (b) => b.length > 8 && b[0] === 0x89 && b.toString('latin1', 1, 4) === 'PNG', jpg: (b) => b.length > 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff,
@@ -818,7 +951,7 @@ async function api(req, res, url, ctx) {
 		const z = zipWriter((b) => res.write(b));
 		for (const r of files.sort()) {
 			const e = idx.get(r) || { path: r, kind: isMarkdown(r) ? 'note' : isTextDoc(r.split('/').pop()) ? 'text' : 'file', is_dir: false, fm: {} };
-			if (A.level(e, v) < A.READ && A.level({ ...e, kind: 'file' }, v) < A.READ) continue;
+			if (idx.isAttachment(r) ? attachmentLevel(r, v) < A.READ : A.level(e, v) < A.READ) continue;
 			const f = vaultFile(r); if (!f) continue;
 			try { const st = fs.statSync(f); z.add(r, fs.readFileSync(f), st.mtimeMs); } catch { /* changed meanwhile */ }
 		}
@@ -870,7 +1003,22 @@ async function api(req, res, url, ctx) {
 	}
 	case 'GET /api/v1/search': {
 		const pre = cleanPath(q.get('prefix') || '') ?? '';
-		return json(res, 200, search(q.get('q') || '', v, { limit: Math.min(100, Number(q.get('limit')) || 20), offset: Math.max(0, Number(q.get('offset')) || 0), prefix: pre, sort: String(q.get('sort') || '') }));
+		const opts = { limit: Math.min(100, Number(q.get('limit')) || 20), offset: Math.max(0, Number(q.get('offset')) || 0), prefix: pre, sort: String(q.get('sort') || '') };
+		const f = metaFilters(q);
+		// With project/area/status/tag filters (or meta=1): front-matter, description and alias matches too, for agents.
+		if (f || q.get('meta') === '1') return json(res, 200, metaSearch(q.get('q') || '', v, f, opts));
+		return json(res, 200, search(q.get('q') || '', v, opts));
+	}
+	case 'GET /api/v1/workspaces': return json(res, 200, { workspaces: [{ id: WORKSPACE || 'local', name: config().siteName, home: true }] });
+	case 'GET /api/v1/find': return json(res, 200, { q: q.get('q') || '', items: findNotes(q.get('q') || '', v, { limit: Math.min(50, Number(q.get('limit')) || 10), filters: metaFilters(q) }) });
+	case 'GET /api/v1/project': return json(res, 200, projectLookup(q.get('name') || '', v));
+	case 'GET /api/v1/daily': {
+		const t = D.fromIso(q.get('date')) || (() => { const n = nowFrom({}); return { y: n.y, m: n.m, d: n.d }; })();
+		const p = dailyPath(t);
+		if (!p) throw httpError(400, 'The daily-notes folder or format is not usable');
+		const e = idx.get(p); const L = e ? A.level(e, v) : A.NONE;
+		const nav = { date: D.iso(t), prev: D.iso(D.addDays(t, -1)), next: D.iso(D.addDays(t, 1)) };
+		return json(res, 200, { path: p, exists: L >= A.TITLE, writable: L >= A.TITLE ? L === A.WRITE : A.folderCap(v, p) === A.WRITE, ...nav });
 	}
 	case 'GET /api/v1/switch': return json(res, 200, { items: switcher(q.get('q'), v) });
 	case 'GET /api/v1/tags': {
@@ -895,13 +1043,16 @@ async function api(req, res, url, ctx) {
 		const p = path_(); if (levelOf(p, v) < A.READ) return notFound();
 		const items = []; const seen = new Set(); let privateCount = 0;
 		for (const r of idx.outlinkDetail(p)) {
-			const key = r.dst || 'raw:' + r.raw.toLowerCase();
+			// Links into hidden notes are keyed like missing ones (by their text), so grouping can't show they share a target.
+			const hid = r.dst && A.level(idx.get(r.dst), v) < A.TITLE && looksMissing(r.dst);
+			const key = r.dst && !hid ? r.dst : 'raw:' + r.raw.toLowerCase();
 			if (seen.has(key)) continue; seen.add(key);
 			if (!r.dst) { if (r.kind === 'wiki' && !idx.resolveMedia(r.raw, p) && !idx.resolveImage(r.raw, p, true)) items.push({ raw: r.raw, missing: true }); continue; }
 			if (r.dst === p) continue;
 			const e = idx.get(r.dst); const L = A.level(e, v);
 			if (L >= A.TITLE) items.push({ path: r.dst, title: e.title, raw: r.raw });
-			else if (A.zoneOf(r.dst) && A.personalLinkMode(r.dst) === 'stub') privateCount++;
+			else if (looksMissing(r.dst)) { if (r.kind === 'wiki') items.push({ raw: r.raw, missing: true }); }
+			else if (A.personalLinkMode(r.dst) === 'stub') privateCount++;
 		}
 		return json(res, 200, { items, privateCount });
 	}
@@ -911,6 +1062,7 @@ async function api(req, res, url, ctx) {
 		const t = D.fromIso(b.date) || (() => { const n = nowFrom(b); return { y: n.y, m: n.m, d: n.d }; })();
 		const p = dailyPath(t);
 		if (!p) throw httpError(400, 'The daily-notes folder or format is not usable');
+		if (A.folderCap(v, p) === A.NONE) throw httpError(403, 'You cannot create notes here');
 		const e = idx.get(p);
 		const nav = { date: D.iso(t), prev: D.iso(D.addDays(t, -1)), next: D.iso(D.addDays(t, 1)) };
 		if (e) { if (A.level(e, v) < A.TITLE) return notFound(); return json(res, 200, { path: p, created: false, ...nav }); }
@@ -996,10 +1148,25 @@ async function api(req, res, url, ctx) {
 		if (c && levelOf(c, v) < A.TITLE) return notFound();
 		return json(res, 200, graph(v, c, Number(q.get('depth')) || 1));
 	}
-	case 'GET /api/v1/history': { const p = path_(); if (levelOf(p, v) < A.READ) return notFound(); return json(res, 200, { items: await gitv.log(p, Number(q.get('limit')) || 50) }); }
+	case 'GET /api/v1/history': {
+		const p = path_(); if (levelOf(p, v) < A.READ) return notFound();
+		if (!A.restricted(v)) return json(res, 200, { items: await gitv.log(p, Number(q.get('limit')) || 50) });
+		// Folder rules: only versions saved while the note was somewhere this viewer may read, and no messages that
+		// name hidden folders (a move out of a hidden folder shows as "Created").
+		const hw = A.hiddenWords(v);
+		const named = (s) => hw.all || hw.words.some((w) => s.toLowerCase().includes(w.toLowerCase()));
+		const items = (await gitv.log(p, Number(q.get('limit')) || 50, { paths: true }))
+			.filter((it) => it.path && A.folderCap(v, it.path) >= A.READ)
+			.map(({ path: at, from, status, ...it }) => {
+				const fromOk = from && A.folderCap(v, from) >= A.READ;
+				const subject = !named(it.subject) ? it.subject : status === 'A' || (status === 'R' && !fromOk) ? `Created ${at || p}` : status === 'R' ? `Moved ${from} to ${at}` : status === 'D' ? `Deleted ${at || p}` : `Edited ${at || p}`;
+				return { ...it, subject };
+			});
+		return json(res, 200, { items });
+	}
 	case 'GET /api/v1/diff': { const p = path_(); if (levelOf(p, v) < A.READ) return notFound(); return send(res, 200, await gitv.diff(p, String(q.get('rev') || '')), { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' }); }
 	case 'GET /api/v1/version': { const p = path_(); if (levelOf(p, v) < A.READ) return notFound(); return send(res, 200, await gitv.show(p, String(q.get('rev') || '')), { 'Content-Type': 'text/markdown; charset=utf-8', 'Cache-Control': 'no-store' }); }
-	case 'GET /api/v1/sources': if (!v.editor) return notFound(); return json(res, 200, { sources: sourcesStatus() });
+	case 'GET /api/v1/sources': if (!v.editor || A.restricted(v)) return notFound(); return json(res, 200, { sources: sourcesStatus() });
 	case 'POST /api/v1/preview': {
 		const b = await readJson(req, 3 * 1024 * 1024);
 		const p = cleanPath(String(b.path || '')) || 'Notes/untitled.md';
@@ -1024,24 +1191,26 @@ async function api(req, res, url, ctx) {
 	}
 	case 'GET /api/v1/token': {
 		if (!token) return notFound();
-		return json(res, 200, { id: token.id, name: token.name, scopes: token.scopes, canWrite: (token.scopes.write || []).length > 0, expires: token.expires || 0, site: config().siteName, version: VERSION });
+		const { rules, ...shown } = token.scopes;
+		return json(res, 200, { id: token.id, name: token.name, scopes: shown, canWrite: (token.scopes.write || []).length > 0, expires: token.expires || 0, site: config().siteName, version: VERSION,
+			workspace: WORKSPACE, readOnly: A.readOnlyRuleFolders(v), limited: A.restricted(v) });
 	}
 	case 'GET /api/v1/attachments': {
 		if (!v.editor) return notFound();
 		const items = [];
 		for (const p of idx.attachmentPaths()) {
-			if (A.level({ path: p, kind: 'file', is_dir: false, fm: {} }, v) < A.READ) continue;
+			if (attachmentLevel(p, v) < A.READ) continue;
 			try { const st = fs.statSync(vaultFile(p)); items.push({ path: p, size: st.size, mtime: st.mtimeMs, readOnly: A.isReadOnlyArea(p) }); } catch { /* gone */ }
 		}
 		return json(res, 200, { items: items.sort((a, b) => b.size - a.size).slice(0, 500) });
 	}
 	case 'POST /api/v1/note/delete': {
 		const b = await readJson(req); const p = cleanPath(String(b.path || ''));
-		if (p && !idx.get(p) && idx.isAttachment(p)) {
+		if (p && !idx.get(p) && idx.isAttachment(p) && attachmentLevel(p, v) >= A.READ) {
 			// An image: whoever may write there may delete it.
 			if (token) throw httpError(403, 'Tokens cannot delete images');
+			if (attachmentLevel(p, v) < A.READ) throw httpError(403, 'You cannot delete this note');
 			checkWritableAny(p, v);
-			if (A.level({ path: p, kind: 'file', is_dir: false, fm: {} }, v) < A.READ) throw httpError(403, 'You cannot delete this image');
 			fs.unlinkSync(vaultFile(p)); pruneEmpty(p); quota.recount();
 			const rev = await gitv.commit([p], `Delete ${p}`, v);
 			idx.update();
@@ -1058,7 +1227,9 @@ async function api(req, res, url, ctx) {
 		const b = await readJson(req); const from = cleanPath(String(b.from || '')); const to = cleanPath(String(b.to || ''));
 		const e = from && idx.get(from);
 		if (!e || A.level(e, v) < A.WRITE) throw httpError(403, 'You cannot move this note');
-		if (!to || idx.get(to) || fs.existsSync(vaultFile(to) || '/nonexistent-x')) throw httpError(409, 'A note already exists there');
+		if (!to) throw httpError(400, 'path required');
+		if (A.folderCap(v, to) < A.WRITE) throw httpError(403, 'You cannot create notes here');
+		if (idx.get(to) || fs.existsSync(vaultFile(to) || '/nonexistent-x')) throw httpError(409, 'A note already exists there');
 		checkWritablePath(to, v);
 		// Work out every rewrite first (links resolve against the old name), then move and write, then one commit.
 		const plan = b.updateLinks === false ? { writes: [], updated: [], notUpdated: [], hidden: 0 } : planLinkRewrites(from, to, v);
@@ -1453,12 +1624,49 @@ async function internal(req, res) {
 	case 'info': return json(res, 200, { owner: c.owner, quota: quota.limit(), used: quota.usage(true), entries: idx.all().size, personalRoots: ownZones(c.owner), history: gitv.enabled(), version: VERSION });
 	case 'token': {
 		if (!/^[A-Za-z0-9-]{8,60}$/.test(String(o.id || '')) || !/^[0-9a-f]{64}$/.test(String(o.hash || ''))) return json(res, 400, { error: 'bad token' });
+		// An app approved by a member belongs to that member (and has their folder rules); Personal is the owner's only.
+		const owner = o.owner && o.owner !== c.owner ? (A.memberRow(String(o.owner)) ? String(o.owner) : null) : c.owner;
+		if (!owner) return json(res, 403, { error: 'not a member of this workspace' });
 		const list = (x) => (Array.isArray(x) ? x : []).map((s) => (s === '' ? '' : cleanPath(String(s)))).filter((s) => s !== null).slice(0, 20);
-		const personal = list(o.personal).filter((r) => ownZones(c.owner).some((z) => r === z || r.startsWith(z + '/')));
+		const personal = owner === c.owner ? list(o.personal).filter((r) => ownZones(c.owner).some((z) => r === z || r.startsWith(z + '/'))) : [];
 		open().prepare('DELETE FROM tokens WHERE id = ?').run(o.id);
-		const t = auth.createToken({ id: o.id, hash: o.hash, name: String(o.name || 'App').slice(0, 80), owner: c.owner, read: list(o.read), personal, write: list(o.write), days: Math.min(400, Number(o.days) || 0) });
+		const t = auth.createToken({ id: o.id, hash: o.hash, name: String(o.name || 'App').slice(0, 80), owner, read: list(o.read), personal, write: list(o.write), days: Math.min(400, Number(o.days) || 0) });
 		return json(res, 200, { id: t.id, scopes: t.scopes });
 	}
+	case 'token-check': {
+		// The router asks whether a token of this workspace is valid before sending it on to a workspace it is linked to.
+		if (!/^[0-9a-f]{64}$/.test(String(o.hash || ''))) return json(res, 400, { error: 'bad token' });
+		const t = open().prepare('SELECT * FROM tokens WHERE hash = ?').get(String(o.hash));
+		if (!t || t.revoked || (t.expires && Date.now() > t.expires)) return json(res, 200, { ok: false });
+		if (Date.now() - t.last_used > 60000) open().prepare('UPDATE tokens SET last_used = ? WHERE id = ?').run(Date.now(), t.id);
+		return json(res, 200, { ok: true, id: t.id, owner: t.owner, name: t.name });
+	}
+	case 'members': {
+		const tops = new Set();
+		for (const e of idx.all().values()) if (e.path.includes('/')) tops.add(e.path.split('/')[0]);
+		for (const p of idx.attachmentPaths()) if (p.includes('/')) tops.add(p.split('/')[0]);
+		const members = open().prepare('SELECT uid, name, role, rules, added, seen FROM members ORDER BY added').all().map((m) => ({ ...m, rules: m.rules ? A.cleanRules(JSON.parse(m.rules)) : null }));
+		for (const m of members) for (const k of Object.keys(m.rules?.rules || {})) tops.add(k.split('/')[0]);
+		return json(res, 200, { owner: c.owner, members, folders: [...tops].filter((x) => !x.startsWith('.')).sort((a, b) => a.localeCompare(b, 'en', { sensitivity: 'base' })) });
+	}
+	case 'member-set': {
+		const uid = String(o.uid || '');
+		if (!/^https:\/\/[a-z0-9.-]+#[A-Za-z0-9-]+$/.test(uid) || uid === c.owner) return json(res, 400, { error: 'bad account' });
+		const r = A.cleanRules(o.rules || {});
+		open().prepare("INSERT INTO members (uid, name, role, added, added_by, rules) VALUES (?,?, 'editor', ?, ?, ?) ON CONFLICT(uid) DO UPDATE SET rules = excluded.rules, name = CASE WHEN excluded.name != '' THEN excluded.name ELSE members.name END")
+			.run(uid, String(o.name || '').slice(0, 80), Date.now(), c.owner, JSON.stringify(r));
+		bumpAccess();
+		return json(res, 200, { ok: true, rules: r });
+	}
+	case 'member-remove': {
+		const uid = String(o.uid || '');
+		const n = Number(open().prepare('DELETE FROM members WHERE uid = ?').run(uid).changes);
+		// Their tokens and apps here stop working with them.
+		open().prepare('UPDATE tokens SET revoked = 1 WHERE owner = ? AND owner != ?').run(uid, c.owner);
+		bumpAccess();
+		return json(res, 200, { removed: n });
+	}
+	case 'member-seen': { open().prepare('UPDATE members SET seen = ?, name = CASE WHEN ? != \'\' THEN ? ELSE name END WHERE uid = ?').run(Date.now(), String(o.name || '').slice(0, 80), String(o.name || '').slice(0, 80), String(o.uid || '')); return json(res, 200, { ok: true }); }
 	case 'revoke': return json(res, 200, { revoked: auth.revokeToken(String(o.id || '')) });
 	case 'tokens': return json(res, 200, { tokens: auth.listTokens().map((t) => ({ id: t.id, name: t.name, revoked: t.revoked, last_used: t.last_used })) });
 	default: return json(res, 400, { error: 'unknown op' });
