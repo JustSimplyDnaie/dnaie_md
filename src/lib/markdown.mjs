@@ -500,6 +500,8 @@ export function createMarkdown({ breaks = false } = {}) {
 	const defFence = md.renderer.rules.fence;
 	md.renderer.rules.fence = (tokens, idx, opts, env, slf) => {
 		const t = tokens[idx];
+		// ```base blocks: a base written inline, run on the server with the viewer's access (env.baseBlock).
+		if (t.info.trim().toLowerCase() === 'base' && env.baseBlock) { const h = env.baseBlock(t.content, env); if (h != null) return h; }
 		if (t.info.trim().toLowerCase() === 'query') return `<div class="query-block" data-query="${esc(t.content.trim().slice(0, 500))}"><p class="muted">Search: <code>${esc(t.content.trim().slice(0, 200))}</code></p></div>\n`;
 		return defFence(tokens, idx, opts, env, slf);
 	};

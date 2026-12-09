@@ -14,8 +14,9 @@
 // What the agent can see and change is decided by the token's scopes on the server, never here.
 import fs from 'node:fs';
 import readline from 'node:readline';
+import { fileURLToPath } from 'node:url';
 
-const VERSION = "2026.12.13";
+const VERSION = "2026.12.15";
 const URL_ = String(process.env.NOTES_URL || 'http://localhost:8137').replace(/\/+$/, '');
 const DEFAULT_WS = String(process.env.NOTES_WORKSPACE || '').trim();
 function token() {
@@ -35,7 +36,7 @@ async function call(path, opts = {}) {
 	let j = null; try { j = JSON.parse(text); } catch { /* markdown */ }
 	if (!r.ok) {
 		const msg = j?.error || text.slice(0, 200) || `HTTP ${r.status}`;
-		throw Object.assign(new Error(r.status === 422 ? `${msg} (${j?.secrets || 'some'} found). Remove it, or call again with redact_secrets: true to save it with those parts replaced by [REDACTED].` : r.status === 409 ? `${msg}. Read the note again (get) and retry with its new hash.` : msg), { status: r.status });
+		throw Object.assign(new Error(r.status === 422 ? `${msg} (${j?.secrets || 'some'} found). Remove it, or call again with redact_secrets: true to save it with those parts replaced by [REDACTED].` : r.status === 409 ? `${msg}. Read the note again (get) and retry with its new hash.` : r.status === 405 ? `${msg}: this token can only read. Ask its owner for one with write access (Settings → Agent tokens).` : msg), { status: r.status });
 	}
 	return raw ? text : j;
 }
@@ -99,6 +100,18 @@ const READ_TOOLS = [
 	{ name: 'tags', description: 'All tags with how many notes use each.',
 		inputSchema: { type: 'object', properties: { ...WS } },
 		run: async (a) => { const r = await get('/api/v1/tags', a); return r.tags.map((t) => `#${t.tag} (${t.count})`).join(', ') || 'No tags.'; } },
+	{ name: 'properties', description: 'Every front-matter property used in the notes, with its type (text, multitext, number, checkbox, date, datetime, tags, aliases) and how many notes use it. Filter notes by one with search.',
+		inputSchema: { type: 'object', properties: { ...WS } },
+		run: async (a) => { const r = await get('/api/v1/properties', a); return r.properties.map((p) => `${p.name} (${p.type}, ${p.count})`).join(', ') || 'No properties.'; } },
+	{ name: 'base', description: 'Run a view of an Obsidian Bases file (.base): the matching notes as a table (only notes this token can read). Without view, the first view.',
+		inputSchema: { type: 'object', properties: { path: { type: 'string', description: 'path of the .base file' }, view: { type: 'string' }, ...WS }, required: ['path'] },
+		run: async (a) => {
+			const r = await get('/api/v1/base?' + q({ path: a.path, view: a.view || '' }), a);
+			if (r.unsupportedView) return r.unsupportedView;
+			const cell = (c) => (c && typeof c === 'object' ? (c.unsupported ? '(not supported)' : '(error)') : String(c ?? '').replace(/\|/g, '\\|').replace(/\n/g, ' '));
+			const head = `View "${r.view.name}" (${r.view.type}), ${r.total} note(s)${r.limited ? ', limited' : ''}. Other views: ${r.views.map((v) => v.name).join(', ')}\n${r.errors.length ? r.errors.join('\n') + '\n' : ''}`;
+			return head + `| ${r.columns.map((c) => c.label).join(' | ')} | path |\n|${r.columns.map(() => ' --- |').join('')} --- |\n` + r.rows.map((row) => `| ${row.cells.map(cell).map((x, i) => (r.columns[i].id === 'file.name' ? row.title : x)).join(' | ')} | ${row.path} |`).join('\n');
+		} },
 	{ name: 'random', description: 'A random note (its path). Good for reviews.',
 		inputSchema: { type: 'object', properties: { ...WS } },
 		run: async (a) => { const r = await get('/api/v1/random', a); return `Random note: ${r.path}`; } },
@@ -128,11 +141,14 @@ const WRITE_TOOLS = [
 ];
 
 async function tools() {
-	// Write tools show when the token can write in its own workspace or any workspace it is linked to.
-	let canWrite = false;
-	try { canWrite = !!(await about()).canWrite; } catch { /* listed read tools still explain the error when called */ }
-	if (!canWrite) { try { canWrite = (await call('/api/v1/workspaces')).workspaces.some((w) => w.write); } catch { /* older server */ } }
-	return canWrite ? [...READ_TOOLS, ...WRITE_TOOLS] : READ_TOOLS;
+	// Write tools are hidden only when the server has answered that this token can't write anywhere (its own workspace
+	// or a linked one). If that check fails (starting up, offline for a moment), they are listed and the server refuses
+	// a write it doesn't allow; otherwise a brief outage at tools/list would leave the session read-only for good.
+	let own = null, linked = null;
+	try { own = !!(await about()).canWrite; } catch { /* unknown */ }
+	if (own !== true) { try { linked = (await call('/api/v1/workspaces')).workspaces.some((w) => w.write); } catch { /* unknown, or an older server */ } }
+	const readOnly = own === false && linked === false;
+	return readOnly ? READ_TOOLS : [...READ_TOOLS, ...WRITE_TOOLS];
 }
 
 /** One JSON-RPC message in, the response object out (null for notifications). */
@@ -149,7 +165,8 @@ async function handle(m) {
 		if (method === 'ping') return reply({});
 		if (method === 'tools/list') return reply({ tools: (await tools()).map(({ run, ...t }) => t) });
 		if (method === 'tools/call') {
-			const t = (await tools()).find((x) => x.name === params?.name);
+			// Any known tool may be called; the server refuses what the token may not do (with a clear message).
+			const t = [...READ_TOOLS, ...WRITE_TOOLS].find((x) => x.name === params?.name);
 			if (!t) return reply({ content: [{ type: 'text', text: `Unknown or unavailable tool: ${params?.name}` }], isError: true });
 			try { return reply({ content: [{ type: 'text', text: await t.run(params.arguments || {}) }] }); } catch (e) { return reply({ content: [{ type: 'text', text: `dnaie_md: ${e.message}` }], isError: true }); }
 		}
@@ -169,7 +186,9 @@ async function apiFetch(path, { method = 'GET', body, raw = false, workspace } =
 	});
 	return { status: r.status, ok: r.ok, text: await r.text() };
 }
-const isMain = (() => { try { return fs.realpathSync(process.argv[1] || '') === fs.realpathSync(new URL(import.meta.url).pathname); } catch { return false; } })();
+// fileURLToPath, not URL.pathname: on Windows the pathname is "/C:/..." and a path with spaces is %20-encoded,
+// so realpathSync failed and the server never answered.
+const isMain = (() => { try { return fs.realpathSync(process.argv[1] || '') === fs.realpathSync(fileURLToPath(import.meta.url)); } catch { return false; } })();
 if (isMain) {
 	const mcp = createMcp({ fetchApi: apiFetch });
 	const send = (m) => process.stdout.write(JSON.stringify(m) + '\n');

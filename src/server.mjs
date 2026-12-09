@@ -12,6 +12,8 @@ import * as idx from './lib/indexer.mjs';
 import * as gitv from './lib/git.mjs';
 import * as A from './lib/access.mjs';
 import * as auth from './lib/auth.mjs';
+import * as PR from './lib/props.mjs';
+import * as BA from './lib/bases.mjs';
 import { renderMarkdown, renderPlain, splitFrontMatter, renderBody, anchorFor, extractSection, wordCount, taskLines, stripComments, codeMask, fmAliases, WIKI_RE } from './lib/markdown.mjs';
 import { redact, isMarkdown } from './lib/rules.mjs';
 import { send, json, redirect, readJson, readBody, readRaw, cleanPath, vaultFile, esc, clientIp, rateLimit, httpError, sha256, cookies, slugify, cookie, isLoopback, rand } from './lib/util.mjs';
@@ -82,6 +84,10 @@ function attachmentLevel(p, v) {
 /** Hidden from the viewer by a folder rule or access setting, outside Personal zones: such targets look exactly like
  *  links to notes that don't exist (no title, no stub). Personal zones keep their own stub/hidden choice. */
 const looksMissing = (p) => !A.zoneOf(p);
+/** Filters for link resolution: notes/attachments that would look missing to the viewer are treated as absent, so a
+ *  link picks a visible namesake instead of resolving to the hidden one (which would show a hidden namesake exists). */
+const keepNote = (v) => (p) => A.level(idx.get(p), v) >= A.TITLE || !looksMissing(p);
+const keepFile = (v) => (p) => attachmentLevel(p, v) >= A.READ || !looksMissing(p);
 
 function entryOut(e, L) {
 	const o = { path: e.path, title: e.title, kind: e.kind, size: e.size, mtime: e.mtime };
@@ -101,14 +107,86 @@ function softBreaksFor(v) {
 }
 const encPath = (p) => p.split('/').map(encodeURIComponent).join('/');
 
+// ---- Bases (.base, read-only): rows are only ever notes the viewer can READ; links in cells only to notes they can see ----
+function noteCtx(e, v) {
+	const kn = keepNote(v);
+	const linkTo = (p) => ({ link: mdExt(p.split('/').pop()), path: p, text: idx.get(p)?.title || mdExt(p.split('/').pop()) });
+	const file = { name: e.path.split('/').pop(), basename: e.path.split('/').pop().replace(/\.[^.]+$/, ''), path: e.path, folder: e.path.split('/').slice(0, -1).join('/'),
+		ext: (/\.([^./]+)$/.exec(e.path) || [, ''])[1].toLowerCase(), size: e.size, mtime: e.mtime, ctime: e.mtime, tags: e.tags || [] };
+	Object.defineProperty(file, 'links', { enumerable: false, get: () => idx.outlinkRows(e.path).filter((p) => A.level(idx.get(p), v) >= A.TITLE).map(linkTo) });
+	Object.defineProperty(file, 'backlinks', { enumerable: false, get: () => idx.backlinkRows(e.path).filter((p) => A.level(idx.get(p), v) >= A.TITLE).map(linkTo) });
+	return { note: e.fm || {}, file, resolveLink: (t) => idx.resolveWiki(String(t).replace(/^\[\[|\]\]$/g, '').split('|')[0].split('#')[0], e.path, kn) };
+}
+function baseRun(text, v, { view = '', thisPath = '', basePath = '' } = {}) {
+	const parsed = BA.readBase(text);
+	if (parsed.error) return { error: parsed.error };
+	const notes = visible(v).filter(({ e, L }) => L >= A.READ && e.kind === 'note').slice(0, 20000).map(({ e }) => ({ title: e.title, ctx: noteCtx(e, v) }));
+	const te = thisPath && idx.get(thisPath);
+	const thisCtx = te && A.level(te, v) >= A.READ ? noteCtx(te, v) : basePath ? { note: {}, file: { name: basePath.split('/').pop(), basename: basePath.split('/').pop().replace(/\.base$/i, ''), path: basePath, folder: basePath.split('/').slice(0, -1).join('/'), ext: 'base' } } : null;
+	return BA.runView(parsed, view, notes, { thisCtx });
+}
+function cellHtml(c, v, from) {
+	if (c.unsupported) return `<span class="muted base-ns" title="${esc(c.unsupported)}">not supported here</span>`;
+	if (c.error) return `<span class="err base-err" title="${esc(c.error)}">error</span>`;
+	const one = (x) => {
+		if (x === null || x === undefined) return '';
+		if (typeof x === 'boolean') return `<input type="checkbox" disabled ${x ? 'checked' : ''} aria-label="${x ? 'yes' : 'no'}">`;
+		if (x && typeof x === 'object' && 'link' in x) {
+			const p = x.path || idx.resolveWiki(x.link, from, keepNote(v));
+			return p && A.level(idx.get(p), v) >= A.TITLE ? `<a href="/n/${esc(encPath(p))}" data-path="${esc(p)}">${esc(x.text || x.link)}</a>` : esc(x.text || x.link);
+		}
+		if (Array.isArray(x)) return x.map((y) => `<span class="chip">${one(y)}</span>`).join(' ');
+		return esc(BA.toText(x));
+	};
+	return one(c.v);
+}
+function baseHtml(out, v, { path: bp = '', embed = false } = {}) {
+	if (out.error) return `<div class="base base-error"><p class="err">${esc(out.error)}</p></div>`;
+	const tabs = out.views.length > 1 ? `<div class="base-tabs" role="tablist">${out.views.map((x) => `<a role="tab" class="base-tab${x.name === out.view.name ? ' on' : ''}" aria-selected="${x.name === out.view.name}" ${bp ? `href="/n/${esc(encPath(bp))}?view=${encodeURIComponent(x.name)}"` : ''} data-view="${esc(x.name)}">${esc(x.name)}${x.supported ? '' : ' <small>(not supported here)</small>'}</a>`).join('')}</div>` : '';
+	const head = `<div class="base-head">${tabs}<span class="base-count muted">${out.total ?? 0} note${out.total === 1 ? '' : 's'}${out.limited ? ' (limited)' : ''}</span>${bp && !embed && !out.unsupportedView ? `<a class="btn small" href="/api/v1/base?path=${encodeURIComponent(bp)}&view=${encodeURIComponent(out.view.name)}&format=csv" download>CSV</a>` : ''}</div>`;
+	if (out.unsupportedView) return `<div class="base">${head}<p class="muted">${esc(out.unsupportedView)}.</p></div>`;
+	const errs = out.errors.length ? `<p class="err">${out.errors.map(esc).join('<br>')}</p>` : '';
+	const nameLink = (r) => `<a href="/n/${esc(encPath(r.path))}" data-path="${esc(r.path)}">${esc(r.title)}</a>`;
+	const cells = (r) => r.cells.map((c, i) => (out.columns[i].id === 'file.name' ? nameLink(r) : cellHtml(c, v, r.path)));
+	const groups = out.groups || [{ label: null, rows: out.rows }];
+	let body = '';
+	for (const g of groups) {
+		if (g.label !== null) body += `<h3 class="base-group">${esc(out.groupBy)}: ${g.label === '' ? '<span class="muted">(empty)</span>' : esc(g.label)} <small class="muted">${g.rows.length}</small></h3>`;
+		if (out.view.type === 'table') {
+			body += `<div class="table-wrap base-table"><table><thead><tr>${out.columns.map((c) => `<th scope="col">${esc(c.label)}</th>`).join('')}</tr></thead><tbody>${g.rows.map((r) => `<tr>${cells(r).map((h) => `<td>${h}</td>`).join('')}</tr>`).join('') || `<tr><td colspan="${out.columns.length}" class="muted">No notes match.</td></tr>`}</tbody>${out.summaries && g === groups[groups.length - 1] ? `<tfoot><tr>${out.summaries.map((s2) => `<td>${s2 ? (s2.unsupported ? `<span class="muted base-ns" title="${esc(s2.unsupported)}">not supported here</span>` : `<small class="muted">${esc(s2.label)}</small> ${esc(BA.toText(s2.v))}`) : ''}</td>`).join('')}</tr></tfoot>` : ''}</table></div>`;
+		} else if (out.view.type === 'cards') {
+			body += `<div class="base-cards">${g.rows.map((r) => {
+				const img = r.image && r.image.v ? (() => { const x = r.image.v; const t = typeof x === 'object' && x && 'link' in x ? x.link : String(x); const im = idx.resolveImage(t.replace(/^\[\[|\]\]$/g, ''), r.path, true, undefined, keepFile(v)); return im && attachmentLevel(im, v) >= A.READ ? `<img src="/file/${esc(encPath(im))}" alt="" loading="lazy">` : ''; })() : '';
+				return `<div class="base-card">${img}<div class="base-card-b"><b>${nameLink(r)}</b>${r.cells.map((c, i) => (out.columns[i].id === 'file.name' ? '' : `<div class="base-kv"><small class="muted">${esc(out.columns[i].label)}</small> ${cellHtml(c, v, r.path)}</div>`)).join('')}</div></div>`;
+			}).join('') || '<p class="muted">No notes match.</p>'}</div>`;
+		} else {
+			body += `<ul class="base-list">${g.rows.map((r) => `<li>${nameLink(r)}${r.cells.map((c, i) => (out.columns[i].id === 'file.name' ? '' : ` <span class="muted">·</span> ${cellHtml(c, v, r.path)}`)).join('')}</li>`).join('') || '<li class="muted">No notes match.</li>'}</ul>`;
+		}
+	}
+	return `<div class="base base-v-${esc(out.view.type)}"${bp ? ` data-base="${esc(bp)}"` : ''}>${head}${errs}${body}</div>`;
+}
+function baseCsv(out) {
+	const q = (x) => { const s2 = String(x ?? ''); return /[",\n\r]/.test(s2) || /^[=+\-@\t]/.test(s2) ? '"' + (/^[=+\-@\t]/.test(s2) ? "'" : '') + s2.replace(/"/g, '""') + '"' : s2; };
+	const lines = [out.columns.map((c) => q(c.label)).join(',')];
+	for (const r of out.rows) lines.push(r.cells.map((c, i) => q(out.columns[i].id === 'file.name' ? r.title : c.unsupported ? 'not supported here' : c.error ? 'error' : BA.toText(c.v))).join(','));
+	return lines.join('\r\n') + '\r\n';
+}
+
 // ![[Note]], ![[Note#Heading]], ![[Note#^block]]: rendered here, at most 3 deep, with a loop guard. Every embedded
 // note goes through A.level: title-only notes show their title, hidden ones a stub (or nothing), never their text.
 function embedNote(v, target, heading, envIn) {
-	const p = idx.resolveWiki(target, envIn.fromPath);
+	const p = idx.resolveWiki(target, envIn.fromPath, keepNote(v));
 	if (!p) return null;
 	const e = idx.get(p);
-	if (!e || (e.kind !== 'note' && e.kind !== 'text')) return null;
+	if (!e || !['note', 'text', 'base'].includes(e.kind)) return null;
 	const L = A.level(e, v);
+	if (e.kind === 'base') {
+		if (L < A.READ) return looksMissing(p) ? null : '';
+		let text; try { text = readVault(p); } catch { return null; }
+		// this = the note doing the embedding (the top of the embed chain).
+		const top = (envIn.embedStack || [envIn.fromPath])[0];
+		return baseHtml(baseRun(text, v, { view: String(heading || '').replace(/^#/, ''), thisPath: top, basePath: p }), v, { path: p, embed: true });
+	}
 	const part = String(heading || '').split('#').map((x) => x.trim()).filter(Boolean);
 	if (L < A.TITLE) return looksMissing(p) ? null : A.personalLinkMode(p) === 'stub' ? '<div class="embed embed-stub" role="note">A private note is embedded here.</div>' : '';
 	const head = `<a class="embed-head" href="/n/${esc(encPath(p))}${part.length && anchorFor(heading) ? '#' + esc(anchorFor(heading)) : ''}" data-path="${esc(p)}">${esc(e.title)}${part.length ? ' › ' + esc(part.join(' › ')) : ''}</a>`;
@@ -127,7 +205,7 @@ function embedNote(v, target, heading, envIn) {
 // ![[a.m4a]] / ![[v.mp4]] -> player; ![[doc.pdf#page=2]] -> an "Open PDF" card (no frames: the CSP has no frame-src).
 const AUDIO = /\.(mp3|m4a|ogg|oga|wav|flac)$/i, VIDEO = /\.(webm|mp4|m4v|mov|ogv)$/i;
 function mediaEmbed(v, target, heading, fromPath) {
-	const p = idx.resolveMedia(target, fromPath);
+	const p = idx.resolveMedia(target, fromPath, keepFile(v));
 	if (!p) return null;
 	if (attachmentLevel(p, v) < A.READ) return looksMissing(p) ? null : '<span class="img-ph">Attachment: private</span>';
 	const src = '/file/' + esc(encPath(p)), name = esc(p.split('/').pop());
@@ -146,16 +224,17 @@ function linkEnv(v, fromPath) {
 	};
 	return {
 		fromPath,
-		resolve: (t, from) => { const p = idx.resolveWiki(t, from); return p ? view(p) : null; },
+		resolve: (t, from) => { const p = idx.resolveWiki(t, from, keepNote(v)); return p ? view(p) : null; },
 		resolveRel: (h, from) => { const p = idx.resolveRel(h, from); if (!p) return null; const r = view(p); const hash = h.includes('#') ? h.split('#')[1] : ''; return { ...r, hash }; },
 		image: (t, from, embed) => {
-			const p = idx.resolveImage(t, from, embed);
+			const p = idx.resolveImage(t, from, embed, undefined, keepFile(v));
 			if (!p) return null;
 			if (attachmentLevel(p, v) >= A.READ) return { src: '/file/' + p.split('/').map(encodeURIComponent).join('/') };
 			return looksMissing(p) ? null : { hidden: true };
 		},
 		embed: (t, heading, env) => embedNote(v, t, heading, env),
 		media: (t, heading) => mediaEmbed(v, t, heading, fromPath),
+		baseBlock: (yamlText, env) => baseHtml(baseRun(yamlText, v, { thisPath: (env.embedStack || [fromPath])[0] }), v, { embed: true }),
 		softBreaks: softBreaksFor(v),
 	};
 }
@@ -195,7 +274,9 @@ function rewriteLinks(text, src, srcNew, from, to, newName, wikiOnly = false) {
 	return { text: out.join('\n'), n };
 }
 function planLinkRewrites(from, to, v) {
-	const newName = wikiNameFor(to, from);
+	// A member with folder rules always gets the path form: choosing the bare name only when it is unique would
+	// show whether a hidden note of the same name exists.
+	const newName = A.restricted(v) ? mdExt(to) : wikiNameFor(to, from);
 	const writes = [], updated = [], notUpdated = []; let hidden = 0;
 	const srcs = new Set(idx.backlinkRows(from)); srcs.add(from);
 	for (const src of srcs) {
@@ -216,6 +297,8 @@ function planLinkRewrites(from, to, v) {
 
 // ---- Daily notes and templates (Obsidian's .obsidian/daily-notes.json and templates.json are honoured) ----
 function obsJson(name) { try { const j = JSON.parse(fs.readFileSync(path.join(VAULT, '.obsidian', name), 'utf8')); return j && typeof j === 'object' ? j : {}; } catch { return {}; } }
+/** Property types from .obsidian/types.json ({ "types": { name: type } }); read only, never written. */
+function propTypes() { const t = obsJson('types.json').types; const out = {}; if (t && typeof t === 'object') for (const [k, x] of Object.entries(t)) if (PR.PROP_TYPES.includes(x)) out[k] = x; return out; }
 function dailyConf() {
 	const c = obsJson('daily-notes.json');
 	return { folder: cleanPath(String(c.folder ?? 'Daily').replace(/^\/+|\/+$/g, '')) ?? 'Daily', format: String(c.format || 'YYYY-MM-DD').slice(0, 60), template: String(c.template || '') };
@@ -541,11 +624,13 @@ function graph(v, center, depth = 1) {
 	const all = idx.allLinks();
 	if (center) {
 		const seen = new Set([center]); let frontier = [center];
-		for (let d = 0; d < Math.min(2, depth); d++) {
+		// Walk only through notes the viewer can see: a hidden note in between would otherwise bring in notes that are
+		// linked to each other only through it (showing that it exists and what it links).
+		for (let d = 0; d < Math.min(3, depth); d++) {
 			const next = [];
 			for (const l of all) {
-				if (frontier.includes(l.src) && !seen.has(l.dst)) { seen.add(l.dst); next.push(l.dst); }
-				if (frontier.includes(l.dst) && !seen.has(l.src)) { seen.add(l.src); next.push(l.src); }
+				if (frontier.includes(l.src) && !seen.has(l.dst)) { seen.add(l.dst); if (ok(l.dst)) next.push(l.dst); }
+				if (frontier.includes(l.dst) && !seen.has(l.src)) { seen.add(l.src); if (ok(l.src)) next.push(l.src); }
 			}
 			frontier = next;
 		}
@@ -595,7 +680,8 @@ function sourcesStatus() {
 	return Object.entries(st).map(([id, m]) => ({ id, host: m.host, scannedAt: m.scannedAt, ok: m.ok, error: m.error || '', copied: m.copied || 0, listed: m.listed || 0, locked: m.locked || 0, redactions: m.redactions || 0, lastOk: m.lastOk || '' }));
 }
 
-function noteJson(p, v, { render = true } = {}) {
+function noteJson(p, v, opts = {}) {
+	const { render = true } = opts;
 	const e = idx.get(p);
 	const L = A.level(e, v);
 	if (L < A.TITLE) return null;
@@ -603,12 +689,14 @@ function noteJson(p, v, { render = true } = {}) {
 	if (L === A.TITLE || e.kind === 'locked' || e.kind === 'file') return base;
 	const text = readVault(p);
 	const out = { ...base, hash: e.hash, markdown: text, visibility: A.zoneOf(p) ? 'personal' : A.visibilityOf(e), readOnly: A.isReadOnlyArea(p) };
+	if (e.kind === 'base') { if (render) { const r = baseRun(text, v, { view: opts.view || '', basePath: p }); out.html = baseHtml(r, v, { path: p }); out.views = r.views; out.view = r.view?.name; } return out; }
 	if (render) {
 		if (e.kind === 'note') {
 			const r = renderMarkdown(text, { ...linkEnv(v, p), tasks: L === A.WRITE });
 			out.html = r.html; out.outline = r.outline; out.fm = r.fm;
 			if (r.cssclasses.length) out.cssclasses = r.cssclasses;
 			out.count = wordCount(splitFrontMatter(text).body);
+			const pr = PR.readProps(text, propTypes()); if (pr.rows.length) out.props = pr.rows;
 			const dd = dailyDateOf(p);
 			if (dd) out.daily = { date: D.iso(dd), prev: D.iso(D.addDays(dd, -1)), next: D.iso(D.addDays(dd, 1)) };
 		}
@@ -631,7 +719,7 @@ function llmsTxt(v) {
 	t += `- [Search](${u}/api/v1/search?q=term): full-text search with snippets; \`limit\`, \`offset\`, \`prefix\`\n`;
 	t += `- [Note](${u}/api/v1/note?path=PATH): JSON with markdown, front-matter, backlinks and outline (\`render=0\` skips HTML)\n`;
 	t += `- [Raw](${u}/api/v1/raw?path=PATH): the markdown file itself\n`;
-	t += `- [Tags](${u}/api/v1/tags), [Recent](${u}/api/v1/recent), [Graph](${u}/api/v1/graph), [Backlinks](${u}/api/v1/backlinks?path=PATH) (with the linking line as \`context\`), [Outgoing links](${u}/api/v1/outgoing?path=PATH) (unresolved ones marked \`missing\`), [Random note](${u}/api/v1/random)\n\n`;
+	t += `- [Tags](${u}/api/v1/tags), [Recent](${u}/api/v1/recent), [Graph](${u}/api/v1/graph), [Backlinks](${u}/api/v1/backlinks?path=PATH) (with the linking line as \`context\`), [Outgoing links](${u}/api/v1/outgoing?path=PATH) (unresolved ones marked \`missing\`), [Random note](${u}/api/v1/random), [Properties](${u}/api/v1/properties) (every front-matter property with its type and count), [Base view](${u}/api/v1/base?path=PATH.base&view=NAME) (an Obsidian Bases view as rows; \`format=csv\`)\n\n`;
 	for (const [g, list] of groups) {
 		t += `## ${g} (${list.length})\n\n`;
 		for (const e of list.slice(0, 400)) t += `- [${e.title.replace(/[\[\]]/g, '')}](${u}/api/v1/raw?path=${encodeURIComponent(e.path)}): ${e.path}\n`;
@@ -643,7 +731,7 @@ function llmsTxt(v) {
 
 // ---- Writing ----
 function checkWritablePath(p, v) {
-	if (!p || !isMarkdown(p) || !/\.md$/i.test(p)) throw httpError(400, 'Notes are .md files');
+	if (!p || !/\.(md|base|canvas)$/i.test(p)) throw httpError(400, 'Notes are .md files');
 	checkWritableAny(p, v);
 }
 /** May the viewer create or change the file at p (any kind)? */
@@ -655,13 +743,16 @@ function checkWritableAny(p, v) {
 	// Folder rules come first and never look at what exists, so a refusal says nothing about hidden notes.
 	const cap = A.folderCap(v, p);
 	if (cap === A.NONE) throw httpError(403, 'You cannot create notes here');
-	if (cap < A.WRITE) throw httpError(403, idx.get(p) ? 'You cannot edit this note' : 'You cannot create notes here');
-	const e = idx.get(p);
+	if (cap < A.WRITE) throw httpError(403, idx.get(p) && A.level(idx.get(p), v) >= A.TITLE ? 'You cannot edit this note' : 'You cannot create notes here');
+	// An existing note the viewer can't see is answered exactly like a missing one (no "cannot edit this note").
+	const e0 = idx.get(p), e = e0 && A.level(e0, v) >= A.TITLE ? e0 : null;
 	if (e) { if (A.level(e, v) < A.WRITE) throw httpError(403, 'You cannot edit this note'); return; }
-	if (v.kind === 'token') { if (!A.tokenCanWrite(v, p)) throw httpError(403, 'This token cannot write there'); return; }
+	const refuse = () => httpError(403, v.kind === 'token' ? 'This token cannot write there' : 'You cannot create notes here');
+	if (v.kind === 'token') { if (!A.tokenCanWrite(v, p) || e0) throw refuse(); return; }
 	// New note: editors anywhere outside Personal zones; a zone only by its owner.
 	const z = A.zoneOf(p);
-	if (z ? !(v.kind === 'local' || (v.kind === 'person' && v.uid === z.owner && v.allowed)) : !v.editor) throw httpError(403, 'You cannot create notes here');
+	if (z ? !(v.kind === 'local' || (v.kind === 'person' && v.uid === z.owner && v.allowed)) : !v.editor) throw refuse();
+	if (e0) throw refuse();
 }
 
 async function saveNote(p, content, v, { baseHash, message, allowRedact }) {
@@ -673,6 +764,9 @@ async function saveNote(p, content, v, { baseHash, message, allowRedact }) {
 		if (sha256(cur).slice(0, 16) !== baseHash) throw Object.assign(httpError(409, 'This note changed since you opened it'), { extra: { conflict: true, hash: e.hash } });
 	}
 	if (!e && baseHash) throw Object.assign(httpError(409, 'This note was deleted or moved since you opened it'), { extra: { conflict: true } });
+	// Obsidian formats must stay readable by Obsidian: refuse a .base that isn't YAML or a .canvas that isn't JSON.
+	if (/\.base$/i.test(p)) { try { const y = YAML.parse(content); if (y !== null && (typeof y !== 'object' || Array.isArray(y))) throw new Error('x'); } catch { throw httpError(422, 'A .base file must be valid YAML (a map of settings)'); } }
+	if (/\.canvas$/i.test(p)) { try { const j = JSON.parse(content || '{}'); if (typeof j !== 'object' || Array.isArray(j) || j === null) throw new Error('x'); } catch { throw httpError(422, 'A .canvas file must be valid JSON Canvas'); } }
 	const r = redact(content);
 	if (r.count && !allowRedact) throw Object.assign(httpError(422, 'Secret-looking text found'), { extra: { secrets: r.count } });
 	const text = r.count ? r.text : content;
@@ -930,7 +1024,7 @@ async function api(req, res, url, ctx) {
 		await gitv.commit([rel], `Upload ${rel}`, v);
 		idx.update();
 		const bn = rel.split('/').pop();
-		const unique = idx.attachmentPaths().filter((x) => x.split('/').pop().toLowerCase() === bn.toLowerCase()).length === 1;
+		const unique = !A.restricted(v) && idx.attachmentPaths().filter((x) => x.split('/').pop().toLowerCase() === bn.toLowerCase()).length === 1;
 		return json(res, 200, { path: rel, embed: `![[${unique ? bn : rel}]]` });
 	}
 	case 'GET /api/v1/export': {
@@ -993,13 +1087,13 @@ async function api(req, res, url, ctx) {
 	}
 	case 'GET /api/v1/note': {
 		const p = path_();
-		const n = noteJson(p, v, { render: q.get('render') !== '0' });
+		const n = noteJson(p, v, { render: q.get('render') !== '0', view: q.get('view') || '' });
 		return n ? json(res, 200, n) : notFound();
 	}
 	case 'GET /api/v1/raw': {
 		const p = path_(); const e = idx.get(p);
-		if (!e || A.level(e, v) < A.READ || !(e.kind === 'note' || e.kind === 'text')) return notFound();
-		return send(res, 200, readVault(p), { 'Content-Type': (e.kind === 'note' ? 'text/markdown' : 'text/plain') + '; charset=utf-8', 'Cache-Control': 'no-store' });
+		if (!e || A.level(e, v) < A.READ || !['note', 'text', 'base', 'canvas'].includes(e.kind)) return notFound();
+		return send(res, 200, readVault(p), { 'Content-Type': (e.kind === 'note' ? 'text/markdown' : e.kind === 'canvas' ? 'application/json' : 'text/plain') + '; charset=utf-8', 'Cache-Control': 'no-store' });
 	}
 	case 'GET /api/v1/search': {
 		const pre = cleanPath(q.get('prefix') || '') ?? '';
@@ -1042,12 +1136,15 @@ async function api(req, res, url, ctx) {
 		// Links from this note: resolved ones the viewer may see, plus unresolved [[targets]] (with a create link).
 		const p = path_(); if (levelOf(p, v) < A.READ) return notFound();
 		const items = []; const seen = new Set(); let privateCount = 0;
-		for (const r of idx.outlinkDetail(p)) {
+		const kn = keepNote(v), kf = keepFile(v);
+		for (const r0 of idx.outlinkDetail(p)) {
+			// A link stored as pointing at a hidden note goes to a visible namesake for this viewer, if there is one.
+			const r = r0.dst && r0.kind === 'wiki' && !kn(r0.dst) ? { ...r0, dst: idx.resolveWiki(r0.raw, p, kn) } : r0;
 			// Links into hidden notes are keyed like missing ones (by their text), so grouping can't show they share a target.
 			const hid = r.dst && A.level(idx.get(r.dst), v) < A.TITLE && looksMissing(r.dst);
 			const key = r.dst && !hid ? r.dst : 'raw:' + r.raw.toLowerCase();
 			if (seen.has(key)) continue; seen.add(key);
-			if (!r.dst) { if (r.kind === 'wiki' && !idx.resolveMedia(r.raw, p) && !idx.resolveImage(r.raw, p, true)) items.push({ raw: r.raw, missing: true }); continue; }
+			if (!r.dst) { if (r.kind === 'wiki' && !idx.resolveMedia(r.raw, p, kf) && !idx.resolveImage(r.raw, p, true, undefined, kf)) items.push({ raw: r.raw, missing: true }); continue; }
 			if (r.dst === p) continue;
 			const e = idx.get(r.dst); const L = A.level(e, v);
 			if (L >= A.TITLE) items.push({ path: r.dst, title: e.title, raw: r.raw });
@@ -1065,7 +1162,7 @@ async function api(req, res, url, ctx) {
 		if (A.folderCap(v, p) === A.NONE) throw httpError(403, 'You cannot create notes here');
 		const e = idx.get(p);
 		const nav = { date: D.iso(t), prev: D.iso(D.addDays(t, -1)), next: D.iso(D.addDays(t, 1)) };
-		if (e) { if (A.level(e, v) < A.TITLE) return notFound(); return json(res, 200, { path: p, created: false, ...nav }); }
+		if (e) { if (A.level(e, v) < A.TITLE) { checkWritablePath(p, v); throw httpError(403, 'You cannot create notes here'); } return json(res, 200, { path: p, created: false, ...nav }); }
 		if (b.create === false) return json(res, 200, { path: p, exists: false, ...nav });
 		const c = dailyConf(), tc = templatesConf();
 		const tpl = c.template ? templateText(c.template, v) : null;
@@ -1150,16 +1247,20 @@ async function api(req, res, url, ctx) {
 	}
 	case 'GET /api/v1/history': {
 		const p = path_(); if (levelOf(p, v) < A.READ) return notFound();
-		if (!A.restricted(v)) return json(res, 200, { items: await gitv.log(p, Number(q.get('limit')) || 50) });
-		// Folder rules: only versions saved while the note was somewhere this viewer may read, and no messages that
-		// name hidden folders (a move out of a hidden folder shows as "Created").
-		const hw = A.hiddenWords(v);
-		const named = (s) => hw.all || hw.words.some((w) => s.toLowerCase().includes(w.toLowerCase()));
+		if (v.kind === 'local' || (v.owner && !A.restricted(v))) return json(res, 200, { items: await gitv.log(p, Number(q.get('limit')) || 50) });
+		// Everyone else (members with folder rules, scoped tokens, people who can't read every Personal section): only
+		// versions saved while the note was somewhere this viewer may read, and no messages that name folders they
+		// can't read (a move from such a folder shows as "Created").
+		const readable = (x) => x === p || A.level({ path: x, kind: 'note', is_dir: false, fm: {} }, v) >= A.READ;
+		const hw = A.hiddenWords(v); const words = new Set(hw.words); let all = hw.all;
+		if (!readable('x.md')) all = true;
+		for (const e of idx.all().values()) { const top = e.path.split('/')[0]; if (e.path.includes('/') && !words.has(top) && !readable(top + '/x.md')) words.add(top); }
+		const named = (s) => all || [...words].some((w) => s.toLowerCase().includes(w.toLowerCase()));
 		const items = (await gitv.log(p, Number(q.get('limit')) || 50, { paths: true }))
-			.filter((it) => it.path && A.folderCap(v, it.path) >= A.READ)
+			.filter((it) => it.path && readable(it.path))
 			.map(({ path: at, from, status, ...it }) => {
-				const fromOk = from && A.folderCap(v, from) >= A.READ;
-				const subject = !named(it.subject) ? it.subject : status === 'A' || (status === 'R' && !fromOk) ? `Created ${at || p}` : status === 'R' ? `Moved ${from} to ${at}` : status === 'D' ? `Deleted ${at || p}` : `Edited ${at || p}`;
+				const fromOk = from && readable(from);
+				const subject = !named(it.subject) && (status !== 'R' || fromOk) ? it.subject : status === 'A' || (status === 'R' && !fromOk) ? `Created ${at || p}` : status === 'R' ? `Moved ${from} to ${at}` : status === 'D' ? `Deleted ${at || p}` : `Edited ${at || p}`;
 				return { ...it, subject };
 			});
 		return json(res, 200, { items });
@@ -1170,8 +1271,40 @@ async function api(req, res, url, ctx) {
 	case 'POST /api/v1/preview': {
 		const b = await readJson(req, 3 * 1024 * 1024);
 		const p = cleanPath(String(b.path || '')) || 'Notes/untitled.md';
+		if (/\.base$/i.test(p)) return json(res, 200, { html: baseHtml(baseRun(String(b.content || ''), v, { basePath: p }), v, { embed: true }), outline: [], fm: {} });
+		if (/\.canvas$/i.test(p)) return json(res, 200, { html: '<p class="muted">JSON Canvas: save to see the board.</p>', outline: [], fm: {} });
 		const r = renderMarkdown(String(b.content || ''), linkEnv(v, p));
-		return json(res, 200, { html: r.html, outline: r.outline, fm: r.fm });
+		return json(res, 200, { html: r.html, outline: r.outline, fm: r.fm, props: PR.readProps(String(b.content || ''), propTypes()) });
+	}
+	case 'POST /api/v1/props/set': {
+		// Change one property in the given note text (not saved: the editor saves as usual). Only the changed bytes move.
+		const b = await readJson(req, 3 * 1024 * 1024);
+		const text = String(b.content ?? '');
+		try {
+			const out = b.remove ? PR.removeProp(text, String(b.key || '')) : PR.setProp(text, b.key, b.value, String(b.type || 'text'));
+			return json(res, 200, { content: out, props: PR.readProps(out, propTypes()) });
+		} catch (e) { throw httpError(422, String(e.message || 'Could not change that property').slice(0, 200)); }
+	}
+	case 'GET /api/v1/base': {
+		// Run a base view: JSON rows (path, title, cells as text) or CSV. Only notes the caller can read.
+		const p = path_(); const e = idx.get(p);
+		if (!e || e.kind !== 'base' || A.level(e, v) < A.READ) return notFound();
+		const out = baseRun(readVault(p), v, { view: q.get('view') || '', basePath: p });
+		if (out.error) return json(res, 422, { error: out.error });
+		if (q.get('format') === 'csv') return send(res, 200, baseCsv(out), { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': `attachment; filename="${(e.title + ' - ' + out.view.name).replace(/[^\w .-]/g, '_')}.csv"`, 'Cache-Control': 'no-store' });
+		const txt = (c) => (c.unsupported ? { unsupported: true } : c.error ? { error: c.error } : BA.toText(c.v));
+		return json(res, 200, { path: p, views: out.views, view: out.view, columns: out.columns, total: out.total, limited: !!out.limited, errors: out.errors, unsupportedView: out.unsupportedView,
+			rows: out.rows.map((r) => ({ path: r.path, title: r.title, cells: r.cells.map(txt) })), groupBy: out.groupBy, groups: out.groups ? out.groups.map((g) => ({ label: g.label, paths: g.rows.map((r) => r.path) })) : undefined,
+			summaries: out.summaries ? out.summaries.map((x) => (x ? { label: x.label, value: x.unsupported ? null : BA.toText(x.v), unsupported: !!x.unsupported || undefined } : null)) : undefined });
+	}
+	case 'GET /api/v1/properties': {
+		// Every property name in notes the viewer can read, with its type and how many notes use it.
+		const types = propTypes(); const m = new Map();
+		for (const { e, L } of visible(v)) {
+			if (L < A.READ || e.kind !== 'note') continue;
+			for (const [k, val] of Object.entries(e.fm || {})) { if (k === '_error') continue; const o = m.get(k) || { name: k, type: PR.typeOf(k, val, types), count: 0 }; o.count++; m.set(k, o); }
+		}
+		return json(res, 200, { properties: [...m.values()].sort((a, c) => c.count - a.count || a.name.localeCompare(c.name)).slice(0, 1000) });
 	}
 	case 'PUT /api/v1/note': {
 		const b = await readJson(req, 3 * 1024 * 1024);
@@ -1228,9 +1361,12 @@ async function api(req, res, url, ctx) {
 		const e = from && idx.get(from);
 		if (!e || A.level(e, v) < A.WRITE) throw httpError(403, 'You cannot move this note');
 		if (!to) throw httpError(400, 'path required');
+		const extOf = (x) => (/\.(base|canvas)$/i.exec(x) || ['', 'md'])[1].toLowerCase();
+		if (extOf(from) !== extOf(to)) throw httpError(400, 'Keep the file type when moving (.md, .base or .canvas)');
 		if (A.folderCap(v, to) < A.WRITE) throw httpError(403, 'You cannot create notes here');
-		if (idx.get(to) || fs.existsSync(vaultFile(to) || '/nonexistent-x')) throw httpError(409, 'A note already exists there');
+		// Permission first, so "already exists" is only ever said about a place the mover may write (and see).
 		checkWritablePath(to, v);
+		if (idx.get(to) || fs.existsSync(vaultFile(to) || '/nonexistent-x')) throw httpError(409, 'A note already exists there');
 		// Work out every rewrite first (links resolve against the old name), then move and write, then one commit.
 		const plan = b.updateLinks === false ? { writes: [], updated: [], notUpdated: [], hidden: 0 } : planLinkRewrites(from, to, v);
 		fs.mkdirSync(path.dirname(vaultFile(to)), { recursive: true });
@@ -1708,6 +1844,7 @@ async function startVault() {
 	ensureDirs();
 	await gitv.ensureRepo();
 	idx.update();
+	try { auth.pruneTokens(); } catch { /* next listing */ }
 	if (config().watch) {
 		try {
 			fs.watch(VAULT, { recursive: true }, (ev, name) => {

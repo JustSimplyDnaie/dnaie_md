@@ -65,6 +65,8 @@ default for the stdio server). Answers only ever contain what the token may see.
 | `search` | full-text search and/or front-matter filters (`project`, `area`, `status`, `tag`), plus title/alias matches |
 | `get` | one note: markdown, tags, backlinks, hash |
 | `list`, `recent`, `backlinks`, `outgoing`, `tags` | browse; `outgoing` also lists `[[links]]` to notes that don't exist |
+| `properties` | every front-matter property with its type and how many notes use it |
+| `base` | run a view of an Obsidian Bases file (`.base`) as a table |
 | `random` | a random note |
 | `daily` | the daily note for a date (`create: true` makes it from the template, with write access) |
 | `workspaces` | the workspaces this connection reaches |

@@ -264,7 +264,15 @@ export function createToken({ name, owner, read = [''], personal = [], write = [
 		.run(id, hash || sha256(tokenSecret), String(name).slice(0, 80), owner, JSON.stringify(scopes), Date.now(), days ? Date.now() + days * DAY : 0);
 	return { id, token: tokenSecret, scopes };
 }
+/** Revoked tokens are kept 30 days (so Settings can show what was revoked lately), expired ones 30 days after expiry. */
+const KEEP_GONE = 30 * 86400000;
+export function pruneTokens(now = Date.now()) {
+	const db = open();
+	db.prepare('UPDATE tokens SET revoked_at = ? WHERE revoked = 1 AND revoked_at = 0').run(now);
+	return Number(db.prepare('DELETE FROM tokens WHERE (revoked = 1 AND revoked_at < ?) OR (expires > 0 AND expires < ?)').run(now - KEEP_GONE, now - KEEP_GONE).changes);
+}
 export function listTokens(owner) {
+	pruneTokens();
 	const rows = owner ? open().prepare('SELECT * FROM tokens WHERE owner = ? ORDER BY created DESC').all(owner) : open().prepare('SELECT * FROM tokens ORDER BY created DESC').all();
 	return rows.map(({ hash, ...r }) => ({ ...r, scopes: JSON.parse(r.scopes), revoked: !!r.revoked }));
 }

@@ -52,7 +52,7 @@ function walk(dir, rel, out, manifests, ignore, images) {
 		if (!d.isFile()) continue;
 		if (name === '.manifest.json') { manifests.push(r); continue; }
 		if (ATTACH_EXT.test(name)) { images.push(r); continue; }
-		if (!isTextDoc(name)) continue;
+		if (!isTextDoc(name) && !/\.(base|canvas)$/i.test(name)) continue;
 		out.push(r);
 	}
 }
@@ -95,10 +95,26 @@ export function update() {
 		let st;
 		try { st = fs.statSync(path.join(VAULT, rel)); } catch { continue; }
 		const cur = entries.get(rel);
-		if (cur && cur.size === st.size && cur.mtime === Math.round(st.mtimeMs) && (cur.kind === 'note' || cur.kind === 'text')) continue;
+		if (cur && cur.size === st.size && cur.mtime === Math.round(st.mtimeMs) && ['note', 'text', 'base', 'canvas'].includes(cur.kind)) continue;
 		if (st.size > MAX_TEXT) continue;
 		const text = fs.readFileSync(path.join(VAULT, rel), 'utf8');
 		const md = isMarkdown(rel);
+		// Obsidian Bases (.base, YAML) and JSON Canvas (.canvas): indexed as their own kinds. A canvas's file nodes count
+		// as links (backlinks, graph); its text nodes are searchable.
+		const special = /\.base$/i.test(rel) ? 'base' : /\.canvas$/i.test(rel) ? 'canvas' : '';
+		if (special) {
+			let body = text, links = [];
+			if (special === 'canvas') {
+				let j = null; try { j = JSON.parse(text); } catch { /* shown as an error */ }
+				const nodes = Array.isArray(j?.nodes) ? j.nodes : [];
+				body = nodes.map((n) => (n && n.type === 'text' ? String(n.text || '') : n && n.type === 'group' ? String(n.label || '') : '')).filter(Boolean).join('\n\n');
+				links = [...new Set(nodes.filter((n) => n && n.type === 'file' && typeof n.file === 'string').map((n) => n.file))].map((raw) => ({ raw, kind: 'wiki' }));
+				links.push(...wikiTargets(stripComments(body)).map((raw) => ({ raw, kind: 'wiki' })));
+			}
+			changed.push({ path: rel, kind: special, is_dir: false, title: rel.split('/').pop().replace(/\.(base|canvas)$/i, ''), size: st.size, mtime: Math.round(st.mtimeMs),
+				hash: sha256(text).slice(0, 16), fm: {}, tags: [], origin: '', meta: {}, body, links });
+			continue;
+		}
 		const { fm, body } = md ? splitFrontMatter(text) : { fm: {}, body: text };
 		const tags = md ? [...new Set([...fmTags(fm), ...inlineTags(body)])] : [];
 		const meta = {};
@@ -156,12 +172,13 @@ export function update() {
 function buildResolver() {
 	const byName = new Map();
 	for (const e of entries.values()) {
-		if (e.kind !== 'note' && e.kind !== 'text') continue;
+		if (!['note', 'text', 'base', 'canvas'].includes(e.kind)) continue;
 		const base = e.path.split('/').pop().toLowerCase();
 		for (const k of new Set([base, base.replace(/\.(md|markdown|mdx)$/, '')])) {
 			if (!byName.has(k)) byName.set(k, []);
 			byName.get(k).push(e.path);
 		}
+		if (e.kind === 'base' || e.kind === 'canvas') continue; // found by file name (with extension) only
 		const t = e.title.toLowerCase();
 		if (!byName.has('title:' + t)) byName.set('title:' + t, []);
 		byName.get('title:' + t).push(e.path);
@@ -178,22 +195,26 @@ function zoneKey(p) {
 	return s[0] === 'Sources' ? s.slice(0, 2).join('/') : s[0];
 }
 
-/** [[target]] from a note -> vault path, or null. */
-export function resolveWiki(target, from) {
+/** [[target]] from a note -> vault path, or null. keep (optional): a filter for the viewer; notes it rejects are treated as if they did not exist, so a link
+ *  never resolves to a hidden note when a visible one of the same name exists (and nothing shows that one exists). */
+export function resolveWiki(target, from, keep = null) {
 	if (!resolver) resolver = buildResolver();
 	let t = String(target).replace(/\\/g, '/').replace(/^\/+/, '').trim();
 	if (!t) return null;
-	if (entries.has(t)) return t;
-	if (entries.has(t + '.md')) return t + '.md';
+	const ok = (p) => !keep || keep(p);
+	if (entries.has(t) && ok(t)) return t;
+	if (entries.has(t + '.md') && ok(t + '.md')) return t + '.md';
 	const lower = t.toLowerCase();
 	const last = lower.split('/').pop();
-	let cands = resolver.get(last) || resolver.get(last.replace(/\.(md|markdown|mdx)$/, '')) || [];
+	const pick = (list) => (keep ? (list || []).filter(keep) : list || []);
+	let cands = pick(resolver.get(last));
+	if (!cands.length) cands = pick(resolver.get(last.replace(/\.(md|markdown|mdx)$/, '')));
 	if (lower.includes('/')) {
 		const tail = lower.replace(/\.(md|markdown|mdx)$/, '');
 		cands = cands.filter((c) => { const lc = c.toLowerCase().replace(/\.(md|markdown|mdx)$/, ''); return lc === tail || lc.endsWith('/' + tail); });
 	}
-	if (!cands.length) cands = resolver.get('alias:' + lower) || [];
-	if (!cands.length) cands = resolver.get('title:' + lower) || [];
+	if (!cands.length) cands = pick(resolver.get('alias:' + lower));
+	if (!cands.length) cands = pick(resolver.get('title:' + lower));
 	if (!cands.length) return null;
 	if (cands.length === 1) return cands[0];
 	const fz = from ? zoneKey(from) : '';
@@ -255,7 +276,7 @@ export function allLinks() {
 export function bump() { generation++; }
 
 /** An image a note refers to: ![[name.png]] (by name, nearest first) or ![](relative/path.png). */
-export function resolveImage(target, from, embed, re = IMAGE_EXT) {
+export function resolveImage(target, from, embed, re = IMAGE_EXT, keep = null) {
 	let t = String(target).split('|')[0].split('#')[0].trim();
 	try { t = decodeURIComponent(t); } catch { /* keep */ }
 	if (!t || !re.test(t) || /^[a-z][a-z0-9+.-]*:/i.test(t)) return null;
@@ -263,15 +284,15 @@ export function resolveImage(target, from, embed, re = IMAGE_EXT) {
 		const p = embed ? path.posix.normalize(t.replace(/^\/+/, '')) : path.posix.normalize(path.posix.join(path.posix.dirname(from || ''), t));
 		if (p.startsWith('..') || p.startsWith('/')) return null;
 		const list = attachments.get(p.split('/').pop().toLowerCase()) || [];
-		if (list.includes(p)) return p;
+		if (list.includes(p) && (!keep || keep(p))) return p;
 		if (!embed) return null;
 	}
-	const list = attachments.get(t.split('/').pop().toLowerCase()) || [];
+	const list = (attachments.get(t.split('/').pop().toLowerCase()) || []).filter((x) => !keep || keep(x));
 	if (!list.length) return null;
 	const fd = path.posix.dirname(from || '');
 	return [...list].sort((a, b) => (path.posix.dirname(a) === fd ? 0 : 1) - (path.posix.dirname(b) === fd ? 0 : 1) || a.length - b.length)[0];
 }
 /** Audio, video or PDF a note embeds with ![[name.ext]]. */
-export const resolveMedia = (target, from) => resolveImage(target, from, true, MEDIA_EXT);
+export const resolveMedia = (target, from, keep = null) => resolveImage(target, from, true, MEDIA_EXT, keep);
 export const attachmentPaths = () => [...attachments.values()].flat();
 export const isAttachment = (p) => (attachments.get(String(p).split('/').pop().toLowerCase()) || []).includes(p);

@@ -77,6 +77,8 @@ export function open() {
 	}
 	// 2026.12.13: members of a shared workspace can have folder rules (JSON { rules, def }; '' = none).
 	try { db.exec("ALTER TABLE members ADD COLUMN rules TEXT NOT NULL DEFAULT ''"); } catch { /* already there */ }
+	// 2026.12.14: when a token was revoked (stamped the first time it is seen revoked; pruned 30 days later).
+	try { db.exec('ALTER TABLE tokens ADD COLUMN revoked_at INTEGER NOT NULL DEFAULT 0'); } catch { /* already there */ }
 	return db;
 }
 

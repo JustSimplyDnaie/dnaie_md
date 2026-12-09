@@ -124,7 +124,7 @@ let sideTab = store.get('tab', 'files');
 const expanded = new Set(store.get('expanded', ['Notes']));
 $$('.side-tabs button').forEach((b) => b.addEventListener('click', () => { sideTab = b.dataset.tab; store.set('tab', sideTab); renderSide(); }));
 
-const typeIcon = (t) => ({ dir: 'folder', section: 'section', note: 'note', text: 'note', file: 'file', locked: 'lock' }[t] || 'file');
+const typeIcon = (t) => ({ dir: 'folder', section: 'section', note: 'note', text: 'note', file: 'file', locked: 'lock', base: 'base', canvas: 'canvas' }[t] || 'file');
 async function treeHtml(dir) {
 	const { items } = await api('/api/v1/tree?dir=' + encodeURIComponent(dir));
 	if (!items.length) return '<li class="t-more">Empty</li>';
@@ -318,16 +318,48 @@ function lockedCard(n) {
 	<dl><dt>Path</dt><dd>${esc(n.path)}</dd>${n.origin ? `<dt>Source</dt><dd>${esc(n.origin)}</dd>` : ''}<dt>${n.isDir ? 'Total size' : 'Size'}</dt><dd>${fmtSize(n.size)}</dd>${n.count ? `<dt>Files</dt><dd>${n.count}</dd>` : ''}<dt>Modified</dt><dd>${n.mtime ? new Date(n.mtime).toLocaleString('en-GB') : 'unknown'}</dd></dl></div>`;
 }
 
+// ---- Properties (front-matter), typed ----
+const PROP_TYPES = { text: 'Text', multitext: 'List', number: 'Number', checkbox: 'Checkbox', date: 'Date', datetime: 'Date and time', tags: 'Tags', aliases: 'Aliases' };
+const isListType = (t) => t === 'multitext' || t === 'tags' || t === 'aliases';
+function propView(r) {
+	const v = r.value;
+	let dd;
+	if (r.readOnly) dd = `<code>${esc(String(v ?? ''))}</code>`;
+	else if (isListType(r.type)) dd = (Array.isArray(v) ? v : v == null || v === '' ? [] : [v]).map((x) => (r.type === 'tags' ? `<a class="chip" href="/tags/${encodeURIComponent(String(x).replace(/^#/, ''))}">#${esc(String(x).replace(/^#/, ''))}</a>` : `<span class="chip">${esc(String(x))}</span>`)).join(' ') || '<span class="muted">empty</span>';
+	else if (r.type === 'checkbox') dd = `<input type="checkbox" disabled ${v ? 'checked' : ''} aria-label="${esc(r.key)}">`;
+	else if (r.type === 'date' && /^\d{4}-\d{2}-\d{2}$/.test(String(v))) dd = `<time datetime="${esc(v)}">${esc(new Date(v + 'T12:00:00').toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' }))}</time>`;
+	else dd = esc(String(v ?? ''));
+	return `<dt>${esc(r.key)}</dt><dd data-type="${esc(r.type)}">${dd}</dd>`;
+}
+function propControl(r) {
+	const k = esc(r.key), v = r.value;
+	if (r.readOnly) return `<code class="pr-ro" title="Nested or repeated: edit it in the text">${esc(String(v ?? ''))}</code>`;
+	if (isListType(r.type)) return `<div class="pr-chips">${(Array.isArray(v) ? v : v == null || v === '' ? [] : [v]).map((x, i) => `<span class="pr-chip">${esc(String(x))}<button type="button" class="pr-x" data-i="${i}" aria-label="Remove ${esc(String(x))}">&times;</button></span>`).join('')}<input type="text" class="pr-in pr-chip-in" placeholder="Add" aria-label="Add to ${k}" enterkeyhint="done"></div>`;
+	if (r.type === 'checkbox') return `<label class="pr-check"><input type="checkbox" class="pr-in" ${v ? 'checked' : ''} aria-label="${k}"></label>`;
+	if (r.type === 'number') return `<input class="pr-in" type="number" step="any" value="${esc(v ?? '')}" aria-label="${k}">`;
+	if (r.type === 'date') return `<input class="pr-in" type="date" value="${esc(/^\d{4}-\d{2}-\d{2}$/.test(String(v)) ? v : '')}" aria-label="${k}">`;
+	if (r.type === 'datetime') return `<input class="pr-in" type="datetime-local" value="${esc(String(v ?? '').replace(' ', 'T').slice(0, 16))}" aria-label="${k}">`;
+	return `<input class="pr-in" type="text" value="${esc(v ?? '')}" aria-label="${k}">`;
+}
+
 async function viewNote(p) {
 	current.path = p;
-	const n = await api('/api/v1/note?path=' + encodeURIComponent(p));
+	const view = new URLSearchParams(location.search).get('view') || '';
+	const n = await api('/api/v1/note?path=' + encodeURIComponent(p) + (view ? '&view=' + encodeURIComponent(view) : ''));
 	document.title = n.title + ' · dnaie_md';
 	revealInTree(p);
 	if (n.kind === 'locked' || n.kind === 'file') { main.innerHTML = lockedCard(n); return; }
+	if (n.kind === 'base' && !n.titleOnly) {
+		// Obsidian Bases: read-only views, built on the server from the notes you can read.
+		main.innerHTML = `${crumbs(p)}<div class="note-head"><h1>${esc(n.title)}</h1><div class="note-tools">${n.editable ? `<a class="btn small" href="/edit/${enc(p)}">${icon('edit')} Edit as text</a>` : ''}<a class="btn small" href="/api/v1/raw?path=${encodeURIComponent(p)}" target="_blank" rel="noopener">Source</a>${me.history ? `<a class="btn small" href="/history/${enc(p)}">${icon('history')} History</a>` : ''}</div></div>
+			<div class="meta-line"><span class="chip">Base</span><span>Updated ${fmtDate(n.mtime)}</span><span class="muted">Views are read-only here; change them in the .base file.</span></div><div class="base-page">${n.html}</div>`;
+		return;
+	}
 	if (n.titleOnly) { main.innerHTML = `${crumbs(p)}<div class="lock-card">${icon('lock', 'big')}<h1>${esc(n.title)}</h1><p>The owner shares only the titles in this section, not the note itself.</p></div>`; return; }
 	const visChip = n.visibility === 'personal' ? `<span class="chip" title="Personal: private to you">${icon('lock')} Personal${n.personal?.mode ? ' · team sees ' + ({ hidden: 'nothing', name: 'section name', titles: 'titles', team: 'everything', public: 'everything (public)' }[n.personal.mode]) : ''}</span>`
 		: `<span class="chip ${n.visibility === 'public' ? 'ok' : ''}">${{ private: 'Private', team: 'Team', public: 'Public' }[n.visibility] || n.visibility}</span>`;
-	const fm = n.fm && Object.keys(n.fm).length ? `<details class="props"><summary>Properties (${Object.keys(n.fm).length})</summary><dl>${Object.entries(n.fm).map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(typeof v === 'object' ? JSON.stringify(v) : v)}</dd>`).join('')}</dl></details>` : '';
+	const fm = n.props?.length ? `<details class="props"><summary>Properties (${n.props.length})</summary><dl>${n.props.map(propView).join('')}</dl></details>`
+		: n.fm && Object.keys(n.fm).length ? `<details class="props"><summary>Properties (${Object.keys(n.fm).length})</summary><dl>${Object.entries(n.fm).map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(typeof v === 'object' ? JSON.stringify(v) : v)}</dd>`).join('')}</dl></details>` : '';
 	const outline = (n.outline || []).filter((h) => h.level <= 4);
 	const bl = n.backlinks || { items: [], privateCount: 0 };
 	main.innerHTML = `<div class="note-wrap"><article>
@@ -626,6 +658,8 @@ async function viewEdit(p) {
 			<button class="btn small primary" id="edSave" title="Save (Ctrl S)">Save</button>
 		</div>
 		<div class="ed-status" id="edStatus" role="status"></div><div class="ed-count" id="edCount" aria-live="off"></div>
+		<details class="props-ed" id="edProps"><summary>Properties <span class="muted" id="edPropsN"></span></summary><div id="edPropsBody"></div>
+			<div class="pr-add"><input id="prNewKey" placeholder="New property" aria-label="New property name" list="prNames" autocapitalize="off" spellcheck="false"><select id="prNewType" aria-label="Type">${Object.entries(PROP_TYPES).map(([t, l]) => `<option value="${t}">${l}</option>`).join('')}</select><button class="btn small" id="prAdd" type="button">Add</button><datalist id="prNames"></datalist></div></details>
 		<div class="ed-panes" id="edPanes"><textarea class="ed-text" id="edText" spellcheck="true" aria-label="Markdown">${esc(content)}</textarea><div class="ed-preview prose" id="edPreview" aria-label="Preview"></div></div>
 	</div>`;
 	const ta = $('#edText'), status = $('#edStatus');
@@ -637,14 +671,79 @@ async function viewEdit(p) {
 	}
 	leaveGuard = async () => !dirty || (await confirmDialog('Leave without saving?', 'Your changes are kept as a draft on this device.', [{ label: 'Keep editing', value: false }, { label: 'Leave', value: true, primary: true }]));
 	window.onbeforeunload = () => (dirty ? true : undefined);
-	let pt = 0;
+	let pt = 0, lastFm = null;
+	const fmBlock = () => (/^\uFEFF?---\r?\n[\s\S]*?\r?\n(?:---|\.\.\.)(?:\r?\n|$)/.exec(ta.value) || [''])[0];
 	const preview = () => {
 		clearTimeout(pt);
 		pt = setTimeout(async () => {
-			const box = $('#edPreview'); if (!box || (narrow() && !$('#edPanes').classList.contains('preview'))) return;
-			try { const r = await api('/api/v1/preview', { method: 'POST', body: { path: $('#edPath').value, content: ta.value } }); box.innerHTML = r.html; if (r.html.includes('<math')) mathCss(); } catch (e) { box.innerHTML = `<p class="err">${esc(e.message)}</p>`; }
+			const box = $('#edPreview'); if (!box) return;
+			const hidden = narrow() && !$('#edPanes').classList.contains('preview');
+			// With the preview hidden (phones), ask only when the front-matter changed, to refresh the properties.
+			if (hidden && fmBlock() === lastFm) return;
+			try {
+				const r = await api('/api/v1/preview', { method: 'POST', body: { path: $('#edPath').value, content: ta.value } });
+				if (!hidden) { box.innerHTML = r.html; if (r.html.includes('<math')) mathCss(); }
+				if (r.props) showProps(r.props);
+			} catch (e) { if (!hidden) box.innerHTML = `<p class="err">${esc(e.message)}</p>`; }
 		}, 350);
 	};
+	// Typed properties above the text: each change is made on the server (only that property's bytes move) and put
+	// back into the text, which saves as usual.
+	const pbox = $('#edPropsBody');
+	let propRows = [];
+	const showProps = (pr) => {
+		lastFm = fmBlock();
+		if ($('#edProps').contains(document.activeElement) && document.activeElement !== $('#edProps summary')) return;
+		propRows = pr.rows || [];
+		$('#edPropsN').textContent = propRows.length ? `(${propRows.length})` : '';
+		if (!pr.ok) { pbox.innerHTML = `<p class="muted pr-err">${esc(pr.error || 'The front-matter could not be read.')}</p>`; return; }
+		pbox.innerHTML = propRows.length ? propRows.map((r, i) => `<div class="pr-row" data-i="${i}"><label class="pr-key" title="${esc(r.key)}">${esc(r.key)}</label><select class="pr-type" aria-label="Type of ${esc(r.key)}" ${r.readOnly ? 'disabled' : ''}>${Object.entries(PROP_TYPES).map(([t, l]) => `<option value="${t}" ${t === r.type ? 'selected' : ''}>${l}</option>`).join('')}</select><div class="pr-val">${propControl(r)}</div><button type="button" class="pr-del btn small" aria-label="Remove ${esc(r.key)}" title="Remove">&times;</button></div>`).join('') : '<p class="muted pr-none">No properties yet.</p>';
+	};
+	const applyProp = async (body) => {
+		try {
+			const r = await api('/api/v1/props/set', { method: 'POST', body: { content: ta.value, ...body } });
+			if (document.activeElement && $('#edProps').contains(document.activeElement)) document.activeElement.blur();
+			ta.value = r.content; dirty = true; showCount(); store.set(draftKey, { content: ta.value, at: Date.now() });
+			showProps(r.props); preview();
+		} catch (e) { toast(e.message); showProps({ ok: true, rows: propRows }); }
+	};
+	const listVal = (r) => (Array.isArray(r.value) ? r.value.map(String) : r.value == null || r.value === '' ? [] : [String(r.value)]);
+	const convert = (r, t) => (isListType(t) ? (isListType(r.type) ? listVal(r) : r.value == null || r.value === '' ? [] : [String(r.value)]) : t === 'checkbox' ? !!r.value && r.value !== 'false' : t === 'number' ? (Number.isFinite(Number(r.value)) ? Number(r.value) : 0) : isListType(r.type) ? listVal(r).join(', ') : t === 'date' ? (/^\d{4}-\d{2}-\d{2}/.exec(String(r.value ?? '')) || [''])[0] : String(r.value ?? ''));
+	const rowOf = (el) => propRows[Number(el.closest('.pr-row')?.dataset.i)];
+	pbox.addEventListener('change', (e) => {
+		const r = rowOf(e.target); if (!r) return;
+		if (e.target.classList.contains('pr-type')) return applyProp({ key: r.key, type: e.target.value, value: convert(r, e.target.value) });
+		if (e.target.classList.contains('pr-chip-in')) return;
+		if (r.type === 'checkbox') return applyProp({ key: r.key, type: r.type, value: e.target.checked });
+		applyProp({ key: r.key, type: r.type, value: r.type === 'number' ? (e.target.value === '' ? 0 : Number(e.target.value)) : e.target.value });
+	});
+	const addChip = (inp) => {
+		const r = rowOf(inp); const x = inp.value.replace(/,+$/, '').trim(); if (!r || !x) return;
+		inp.value = ''; applyProp({ key: r.key, type: r.type, value: [...listVal(r), ...x.split(',').map((y) => y.trim()).filter(Boolean)] });
+	};
+	pbox.addEventListener('keydown', (e) => {
+		if (e.target.classList.contains('pr-chip-in') && (e.key === 'Enter' || e.key === ',')) { e.preventDefault(); addChip(e.target); }
+		else if (e.key === 'Enter' && e.target.classList.contains('pr-in')) { e.preventDefault(); e.target.blur(); }
+	});
+	pbox.addEventListener('focusout', (e) => { if (e.target.classList.contains('pr-chip-in') && e.target.value.trim()) addChip(e.target); });
+	pbox.addEventListener('click', (e) => {
+		const x = e.target.closest('.pr-x'), del = e.target.closest('.pr-del'); const r = rowOf(e.target); if (!r) return;
+		if (x) { const l = listVal(r); l.splice(Number(x.dataset.i), 1); applyProp({ key: r.key, type: r.type, value: l }); }
+		else if (del) applyProp({ key: r.key, remove: true });
+	});
+	$('#prAdd').addEventListener('click', () => {
+		const k = $('#prNewKey').value.trim(); if (!k) { $('#prNewKey').focus(); return; }
+		if (propRows.some((r) => r.key === k)) { toast('That property is already there'); return; }
+		const t = $('#prNewType').value; $('#prNewKey').value = '';
+		applyProp({ key: k, type: t, value: isListType(t) ? [] : t === 'checkbox' ? false : t === 'number' ? 0 : t === 'date' ? localIso() : '' });
+	});
+	$('#prNewKey').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); $('#prAdd').click(); } });
+	$('#prNewKey').addEventListener('change', () => { const o = [...$('#prNames').options].find((x) => x.value === $('#prNewKey').value); if (o?.dataset.type) $('#prNewType').value = o.dataset.type; });
+	$('#edProps').addEventListener('toggle', () => {
+		if (!$('#edProps').open || $('#prNames').options.length) return;
+		api('/api/v1/properties').then((r) => { $('#prNames').innerHTML = r.properties.slice(0, 300).map((x) => `<option value="${esc(x.name)}" data-type="${esc(x.type)}"></option>`).join(''); }).catch(() => {});
+	});
+	if (/^\uFEFF?---\r?\n/.test(content)) $('#edProps').open = true;
 	preview();
 	let dt = 0;
 	// Live word count (selection-aware), counted like the server does: no front-matter, comments or code.
@@ -943,7 +1042,7 @@ async function viewSettings() {
 		${!prefs.publicEnabled ? '<p class="help">Public pages are switched off for the whole vault, so "Public" acts like "Readable by the team" for now.</p>' : ''}
 		<button class="btn primary" id="savePrefs">Save personal settings</button></section>` : ''}
 	${me.editor ? `<section><h2>Agent tokens</h2><p class="help">Keys for scripts and agents to read (and, if you allow it, write) notes through the API, the MCP server or <a href="/llms.txt">llms.txt</a>.${me.hosted ? ' Connected apps (above) appear here too.' : ''} Only a hash is stored; the key is shown once.</p>
-		<div class="table-wrap"><table><thead><tr><th>Name</th><th>Can read</th><th>Last used</th><th></th></tr></thead><tbody>${tokens.tokens.map((t) => `<tr><td>${esc(t.name)}<br><small class="muted">${esc(t.id)}${t.expires ? ' · expires ' + new Date(t.expires).toLocaleDateString('en-GB') : ''}</small></td><td>${t.scopes.read?.length ? t.scopes.read.map((x) => esc(x || (me.personalRoots.length ? 'Everything (not Personal)' : 'Everything'))).join(', ') : 'Nothing'}${t.scopes.personal?.length ? ' + ' + t.scopes.personal.map(esc).join(', ') : ''}${t.scopes.write?.length ? '<br>writes: ' + t.scopes.write.map((x) => esc(x || 'everywhere it can read')).join(', ') : ''}${t.scopes.import?.length ? '<br>imports: ' + t.scopes.import.map(esc).join(', ') : ''}</td><td>${t.last_used ? fmtDate(t.last_used) : 'Never'}</td><td>${t.revoked ? '<span class="muted">Revoked</span>' : `<button class="btn small danger" data-revoke="${esc(t.id)}">Revoke</button>`}</td></tr>`).join('') || '<tr><td colspan="4" class="muted">No tokens yet.</td></tr>'}</tbody></table></div>
+		<div class="table-wrap"><table><thead><tr><th>Name</th><th>Can read</th><th>Last used</th><th></th></tr></thead><tbody>${tokens.tokens.filter((t) => !t.revoked && !(t.expires && t.expires < Date.now())).map((t) => `<tr><td>${esc(t.name)}<br><small class="muted">${esc(t.id)}${t.expires ? ' · expires ' + new Date(t.expires).toLocaleDateString('en-GB') : ''}</small></td><td>${t.scopes.read?.length ? t.scopes.read.map((x) => esc(x || (me.personalRoots.length ? 'Everything (not Personal)' : 'Everything'))).join(', ') : 'Nothing'}${t.scopes.personal?.length ? ' + ' + t.scopes.personal.map(esc).join(', ') : ''}${t.scopes.write?.length ? '<br>writes: ' + t.scopes.write.map((x) => esc(x || 'everywhere it can read')).join(', ') : ''}${t.scopes.import?.length ? '<br>imports: ' + t.scopes.import.map(esc).join(', ') : ''}</td><td>${t.last_used ? fmtDate(t.last_used) : 'Never'}</td><td>${t.revoked ? '<span class="muted">Revoked</span>' : `<button class="btn small danger" data-revoke="${esc(t.id)}">Revoke</button>`}</td></tr>`).join('') || '<tr><td colspan="4" class="muted">No tokens in use.</td></tr>'}</tbody></table></div>${(() => { const gone = tokens.tokens.filter((t) => t.revoked || (t.expires && t.expires < Date.now())); return gone.length ? `<details class="tok-gone"><summary>Revoked or expired (${gone.length})</summary><ul class="plain-list">${gone.map((t) => `<li>${esc(t.name)} <small class="muted">${esc(t.id)} · ${t.revoked ? 'revoked' : 'expired ' + new Date(t.expires).toLocaleDateString('en-GB')}${t.last_used ? ' · last used ' + fmtDate(t.last_used) : ''}</small></li>`).join('')}</ul><p class="help">Removed for good 30 days after they were revoked or ran out.</p></details>` : ''; })()}
 		<h3 class="sub-h">New token</h3>
 		<div class="row"><input type="text" id="tkName" placeholder="Name, e.g. My AI assistant" aria-label="Token name"></div>
 		<div class="row"><input type="text" id="tkRead" placeholder="Folders, comma-separated (empty = everything except Personal)" aria-label="Folders it can read" class="grow"></div>

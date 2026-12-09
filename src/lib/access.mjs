@@ -5,6 +5,8 @@
 import { config, personalZones } from './config.mjs';
 import { open } from './db.mjs';
 
+/** Kinds that are edited as text (notes, plain text, Obsidian .base YAML and .canvas JSON). */
+export const EDITABLE = new Set(['note', 'text', 'base', 'canvas']);
 export const NONE = 0, NAME = 1, TITLE = 2, READ = 3, WRITE = 4;
 
 // Per-section choices an owner can make for their Personal zone.
@@ -177,17 +179,17 @@ export function level(e, v) {
 }
 function baseLevel(e, v) {
 	const z = zoneOf(e.path, e.is_dir);
-	const canEdit = (lvl) => (lvl === READ && (e.kind === 'note' || e.kind === 'text') && !isReadOnlyArea(e.path) ? WRITE : lvl);
+	const canEdit = (lvl) => (lvl === READ && EDITABLE.has(e.kind) && !isReadOnlyArea(e.path) ? WRITE : lvl);
 	if (v.kind === 'local') return canEdit(READ);
 	if (z) {
 		if (v.kind === 'person' && v.uid === z.owner && v.allowed) return canEdit(READ);
 		// Token personal scopes are zone roots ("Personal") or folders inside one ("Personal/dnAI-e").
-		if (v.kind === 'token') return v.allowed && v.uid === z.owner && prefixOk(v.scopes?.personal, e.path) ? (tokenCanWrite(v, e.path) && (e.kind === 'note' || e.kind === 'text') ? WRITE : READ) : NONE;
+		if (v.kind === 'token') return v.allowed && v.uid === z.owner && prefixOk(v.scopes?.personal, e.path) ? (tokenCanWrite(v, e.path) && EDITABLE.has(e.kind) ? WRITE : READ) : NONE;
 		const mode = sectionMode(z.owner, z.section);
 		if (v.kind === 'anon' || !v.allowed) return mode === 'public' && config().public.enabled && v.kind === 'anon' ? READ : NONE;
 		return { hidden: NONE, name: NAME, titles: TITLE, team: READ, public: READ }[mode] ?? NONE;
 	}
-	if (v.kind === 'token') return v.allowed && prefixOk(v.scopes?.read, e.path) ? (tokenCanWrite(v, e.path) && (e.kind === 'note' || e.kind === 'text') ? WRITE : READ) : NONE;
+	if (v.kind === 'token') return v.allowed && prefixOk(v.scopes?.read, e.path) ? (tokenCanWrite(v, e.path) && EDITABLE.has(e.kind) ? WRITE : READ) : NONE;
 	if (v.kind === 'person' && v.editor) return canEdit(READ);
 	const vis = visibilityOf(e);
 	if (v.kind === 'person' && v.team && (vis === 'team' || vis === 'public')) return READ;
