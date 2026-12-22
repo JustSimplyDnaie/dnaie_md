@@ -19,15 +19,27 @@ let me = null;
 let editorApi = null; // set while the editor is open (for the palette, hotkeys and the slash menu)
 let current = { path: '' };
 
-function fmtDate(ms) {
-	if (!ms) return '';
-	const d = new Date(ms), now = Date.now();
-	const diff = (now - ms) / 1000;
+// Times: when the content last changed (the server keeps that even if a sync only touched the file). Rendered as
+// <time> elements that refresh every 30 s, so "5 min ago" never goes stale on an open page; hover = exact time.
+function relText(ms, now = Date.now()) {
+	const d = new Date(ms), diff = (now - ms) / 1000;
+	const hm = d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+	if (diff < -60) return d.toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
 	if (diff < 60) return 'just now';
 	if (diff < 3600) return Math.floor(diff / 60) + ' min ago';
-	if (diff < 86400 && d.getDate() === new Date().getDate()) return 'today ' + d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
-	return d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: d.getFullYear() === new Date().getFullYear() ? undefined : 'numeric' });
+	const day = (t) => { const x = new Date(t); return new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime(); };
+	const days = Math.round((day(now) - day(ms)) / 86400000);
+	if (days === 0) return 'today ' + hm;
+	if (days === 1) return 'yesterday ' + hm;
+	if (days < 7) return d.toLocaleDateString('en-GB', { weekday: 'short' }) + ' ' + hm;
+	return d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: d.getFullYear() === new Date(now).getFullYear() ? undefined : 'numeric' });
 }
+function fmtDate(ms) {
+	if (!ms || !Number.isFinite(+ms)) return '';
+	const d = new Date(+ms);
+	return `<time datetime="${d.toISOString()}" data-ts="${+ms}" title="${d.toLocaleString('en-GB', { dateStyle: 'full', timeStyle: 'short' })}">${relText(+ms)}</time>`;
+}
+setInterval(() => { for (const t of document.querySelectorAll('time[data-ts]')) { const x = relText(+t.dataset.ts); if (t.textContent !== x) t.textContent = x; } }, 30000);
 function fmtSize(n) {
 	if (n == null) return '';
 	if (n < 1024) return n + ' B';
@@ -39,6 +51,13 @@ function toast(msg, ms = 2600) {
 	const t = $('#toast');
 	t.textContent = msg; t.classList.add('show');
 	clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove('show'), ms);
+}
+/** A toast with one button (e.g. Undo), shown a little longer. */
+function toastAction(msg, label, fn, ms = 7000) {
+	toast(msg, ms);
+	const b = document.createElement('button'); b.type = 'button'; b.className = 'toast-btn'; b.textContent = label;
+	b.addEventListener('click', () => { $('#toast').classList.remove('show'); fn(); }, { once: true });
+	$('#toast').append(' ', b);
 }
 
 // ---- API ----
@@ -135,7 +154,8 @@ async function treeHtml(dir) {
 			const open = expanded.has(it.path) && !it.hiddenInside;
 			const kids = open ? `<ul>${await treeHtml(it.path)}</ul>` : '';
 			const count = it.hiddenInside ? '<span class="count" title="Only the section name is shared">private</span>' : it.namesOnly ? '' : `<span class="count">${it.count}</span>`;
-			return `<li><button class="t-row" data-dir="${esc(it.path)}" aria-expanded="${open}" ${it.hiddenInside ? 'disabled' : ''}>${icon('chev', 'chev')}${icon(typeIcon(it.type), 'ico')}<span class="name">${name}</span>${count}</button>${kids}</li>`;
+			const mine = (me?.privateFolders || []).includes(it.path) ? `<span class="only-me" title="Only you can see this folder">${icon('lock')}</span>` : '';
+			return `<li><button class="t-row" data-dir="${esc(it.path)}" aria-expanded="${open}" ${it.hiddenInside ? 'disabled' : ''}>${icon('chev', 'chev')}${icon(typeIcon(it.type), 'ico')}<span class="name">${name}</span>${mine}${count}</button>${kids}</li>`;
 		}
 		const cls = it.type === 'locked' ? 'locked' : it.type === 'file' ? 'file' : '';
 		const title = it.type === 'locked' ? 'Locked: metadata only' : it.type === 'file' ? 'Listed only (not copied)' : it.title;
@@ -150,6 +170,8 @@ async function renderSide() {
 	try {
 		if (sideTab === 'files') {
 			body.innerHTML = `<ul class="tree">${await treeHtml('')}</ul>`;
+		} else if (sideTab === 'bookmarks') {
+			body.innerHTML = `<ul class="side-list bm-list">${await bookmarksHtml()}</ul>`;
 		} else if (sideTab === 'recent') {
 			const { items } = await api('/api/v1/recent?limit=40');
 			body.innerHTML = `<ul class="side-list">${items.map((e) => `<li><a href="${noteUrl(e.path)}">${esc(e.title)}<small>${esc(e.path)} · ${fmtDate(e.mtime)}</small></a></li>`).join('')}</ul>`;
@@ -161,6 +183,9 @@ async function renderSide() {
 	} catch (e) { body.innerHTML = `<p class="err pad">${esc(e.message)}</p>`; }
 }
 $('#sideBody').addEventListener('click', async (e) => {
+	const x = e.target.closest('button[data-bmx]');
+	if (x) { const cur = (await bookmarks()).items; await bmSave(cur.filter((b) => b.i !== +x.dataset.bmx && !b.missing).map(bmRaw)); return; }
+	if (e.target.closest('#bmImport')) { try { await bmSave((await bookmarks()).items.filter((b) => !b.missing).map(bmRaw), { importObsidian: true }); toast('Imported'); } catch (err) { toast(err.message); } return; }
 	const b = e.target.closest('button[data-dir]');
 	if (!b) return;
 	const dir = b.dataset.dir;
@@ -211,6 +236,42 @@ async function revealInTree(p) {
 	else markActive();
 }
 
+// ---- Hover preview (mouse only): hold the pointer on a link to a note to see its start. Uses the same access-checked
+// note API as opening it, so a hidden note can't be previewed. Ctrl/Cmd + click still opens in a new tab. ----
+const hoverCache = new Map();
+let hoverEl = null, hoverT = 0, hoverFor = null;
+function hoverHide() { clearTimeout(hoverT); hoverFor = null; if (hoverEl) hoverEl.hidden = true; }
+if (window.matchMedia?.('(hover: hover) and (pointer: fine)').matches) {
+	document.addEventListener('mouseover', (e) => {
+		const a = e.target.closest?.('a[href^="/n/"]');
+		if (!a || a === hoverFor || !a.closest('.prose, .results, .side-list, .cv-node, .bl-list')) { if (!a && !e.target.closest?.('.hover-pop')) hoverHide(); return; }
+		hoverHide(); hoverFor = a;
+		hoverT = setTimeout(async () => {
+			const u = new URL(a.href, location.href); if (u.origin !== location.origin) return;
+			const p = decodePath(u.pathname.slice(3));
+			if (/\.(base|canvas)$/i.test(p)) return;
+			let n = hoverCache.get(p);
+			if (!n) { try { n = await api('/api/v1/note?path=' + encodeURIComponent(p)); hoverCache.set(p, n); setTimeout(() => hoverCache.delete(p), 60000); } catch { return; } }
+			if (hoverFor !== a || !n.html) return;
+			if (!hoverEl) { hoverEl = document.createElement('div'); hoverEl.className = 'hover-pop prose'; hoverEl.setAttribute('role', 'tooltip'); document.body.appendChild(hoverEl); hoverEl.addEventListener('mouseleave', hoverHide); }
+			const tmp = document.createElement('div'); tmp.innerHTML = n.html;
+			tmp.querySelectorAll('iframe, video, audio, script').forEach((x) => x.remove());
+			const kids = [...tmp.children].slice(0, 8);
+			hoverEl.innerHTML = `<div class="hover-head"><b>${esc(n.title || p)}</b> <small class="muted">${fmtDate(n.mtime)}</small></div>`;
+			kids.forEach((k) => hoverEl.appendChild(k));
+			hoverEl.hidden = false;
+			const r = a.getBoundingClientRect(), w = Math.min(420, window.innerWidth - 24);
+			hoverEl.style.width = w + 'px';
+			hoverEl.style.left = Math.max(12, Math.min(r.left, window.innerWidth - w - 12)) + 'px';
+			const below = r.bottom + 8, h = hoverEl.offsetHeight;
+			hoverEl.style.top = (below + h > window.innerHeight - 8 && r.top - h - 8 > 0 ? r.top - h - 8 : below) + window.scrollY + 'px';
+		}, 450);
+	});
+	document.addEventListener('mouseout', (e) => { if (hoverFor && !e.relatedTarget?.closest?.('.hover-pop') && !hoverFor.contains(e.relatedTarget)) { const was = hoverFor; setTimeout(() => { if (hoverFor === was && !hoverEl?.matches(':hover')) hoverHide(); }, 200); } });
+	document.addEventListener('scroll', hoverHide, { passive: true, capture: true });
+	document.addEventListener('keydown', (e) => { if (e.key === 'Escape') hoverHide(); });
+}
+
 // ---- Router ----
 const routes = [
 	[/^\/$/, viewHome],
@@ -229,6 +290,10 @@ const routes = [
 	[/^\/today$/, () => viewDaily('')],
 	[/^\/daily\/(\d{4}-\d{2}-\d{2})$/, (m) => viewDaily(m[1])],
 	[/^\/clip$/, () => viewClip()],
+	[/^\/tasks$/, viewTasks],
+	[/^\/calendar$/, viewCalendar],
+	[/^\/trash$/, viewTrash],
+	[/^\/bookmarks$/, async () => { sideTab = 'bookmarks'; store.set('tab', sideTab); renderSide(); if (narrow()) drawer(true); main.innerHTML = '<h1 class="page-title">Bookmarks</h1><ul class="side-list bm-list" id="bmPage"></ul>'; $('#bmPage').innerHTML = await bookmarksHtml(); }],
 ];
 function decodePath(s) { return s.split('/').map((x) => { try { return decodeURIComponent(x); } catch { return x; } }).join('/'); }
 let leaveGuard = null;
@@ -239,6 +304,7 @@ async function navigate(url, { replace = false } = {}) {
 	await render();
 }
 async function render() {
+	hoverHide();
 	const path = location.pathname;
 	current = { path: '' };
 	editorApi = null;
@@ -282,18 +348,55 @@ function resultRow(e, extra = '') {
 
 async function viewHome() {
 	document.title = me.siteName || 'dnaie_md';
-	const [recent, src, readme] = await Promise.all([
+	const [recent, src, readme, host] = await Promise.all([
 		api('/api/v1/recent?limit=12'),
 		me.editor ? api('/api/v1/sources').catch(() => ({ sources: [] })) : { sources: [] },
 		api('/api/v1/note?path=README.md').catch(() => null),
+		me.hosted ? api('/api/hosted/me').catch(() => null) : null,
 	]);
 	const srcCards = src.sources.map((s) => `<a class="card" href="${folderUrl('Sources/' + s.id)}"><h3>${esc(s.id)}</h3><p>${s.ok === false ? `<span class="bad">Last sync failed</span> · last good ${fmtDate(Date.parse(s.lastOk)) || 'never'}` : `Synced ${fmtDate(Date.parse(s.scannedAt))}`}</p><p>${s.copied} docs · ${s.listed} listed · ${s.locked} locked</p></a>`).join('');
-	main.innerHTML = `<div class="home-hero"><h1>${esc(me.name ? 'Hello, ' + me.name.split(' ')[0] : 'dnaie_md')}</h1><p>${esc(me.description || '')} Press <kbd>Ctrl</kbd> <kbd>K</kbd> to find anything.</p></div>
-	<div class="row"><a class="btn primary" href="/new">${icon('plus')} New note</a> <a class="btn" href="/search">${icon('search')} Search</a> <a class="btn" href="/graph">${icon('graph')} Graph</a></div>
+	const joined = new URLSearchParams(location.search).get('joined');
+	if (joined) history.replaceState({}, '', '/');
+	const shared = host && !host.owner ? `<div class="team-banner">${icon('users')}<span><strong>${esc(host.workspaceName)}</strong> is shared with you${host.ownerName ? ` by ${esc(host.ownerName)}` : ''}. ${me.readOnlyRules?.length ? 'Some folders are read-only for you.' : 'You can read, add and change notes here.'} <a href="/settings#team">How sharing works</a></span></div>` : '';
+	const empty = `<li class="empty-state">${icon('note')}<p><b>No notes yet.</b></p><p class="muted">Start with a note: a to-do list, meeting notes, an idea. It saves itself as you type.</p>${me.editor ? `<p><a class="btn primary" href="/new">${icon('plus')} Write your first note</a></p>` : ''}</li>`;
+	main.innerHTML = `${joined && host ? `<div class="team-banner ok">${icon('check')}<span>Welcome to <strong>${esc(host.workspaceName)}</strong>! You joined the team.</span></div>` : ''}${shared}<div class="home-hero"><h1>${esc(me.name ? 'Hello, ' + me.name.split(' ')[0] : 'dnaie_md')}</h1><p>${esc(me.description || '')} Press <kbd>Ctrl</kbd> <kbd>K</kbd> to find anything.</p></div>
+	<div class="row">${me.editor ? `<a class="btn primary" href="/new">${icon('plus')} New note</a> ` : ''}<a class="btn" href="/search">${icon('search')} Search</a> <a class="btn" href="/graph">${icon('graph')} Graph</a></div>
+	<div id="gettingStarted"></div>
 	<h2 class="section-title">Recently changed</h2>
-	<ul class="results">${recent.items.map((e) => resultRow(e)).join('') || '<li class="empty">Nothing yet.</li>'}</ul>
+	<ul class="results" id="homeRecent">${recent.items.map((e) => resultRow(e)).join('') || empty}</ul>
 	${srcCards ? `<h2 class="section-title">Sources</h2><div class="cards">${srcCards}</div>` : ''}
 	${readme?.html ? `<h2 class="section-title">About this vault</h2><div class="prose">${readme.html}</div>` : ''}`;
+	if (host && host.canInvite && me.gettingStarted !== 'hidden') gettingStarted(host, recent.items);
+}
+// Getting started (new hosted workspaces, owner): three steps that tick themselves off; can be hidden.
+async function gettingStarted(host, recentItems) {
+	const box = $('#gettingStarted'); if (!box) return;
+	const [inv, tok, ai] = await Promise.all([api('/api/hosted/invites').catch(() => ({ invites: [] })), api('/api/v1/tokens').catch(() => ({ tokens: [] })), api('/api/v1/ai-preferences').catch(() => null)]);
+	const steps = [
+		{ done: recentItems.some((e) => e.path !== 'Welcome.md'), title: 'Write a note', text: 'Press New note and start typing. It saves itself.', href: '/new', cta: 'New note' },
+		{ done: host.members > 0 || inv.invites.length > 0, title: 'Invite your team', text: 'Send a link; pick who can edit and who can only read. Keep some folders just for you.', href: '/settings#team', cta: 'Invite people' },
+		{ done: host.apps.length > 0 || tok.tokens.some((t) => !t.revoked), title: 'Connect your AI', text: `Let Claude or another MCP app read and write your notes${ai && !ai.text ? ', and tell it how you like to work (AI preferences)' : ''}.`, href: '/settings#ai', cta: 'Connect' },
+	];
+	const n = steps.filter((x) => x.done).length;
+	if (!document.body.contains(box)) return;
+	box.innerHTML = `<section class="getting-started" aria-label="Getting started"><div class="gs-head"><h2>Get started <small class="muted">${n} of 3 done</small></h2><button class="btn small" id="gsHide">Hide</button></div>
+		<ol>${steps.map((x) => `<li class="${x.done ? 'done' : ''}"><span class="gs-tick" aria-hidden="true">${x.done ? icon('check') : ''}</span><span class="gs-txt"><strong>${esc(x.title)}</strong><span class="muted">${esc(x.text)}</span></span>${x.done ? '<span class="chip">Done</span>' : `<a class="btn small primary" href="${x.href}">${esc(x.cta)}</a>`}</li>`).join('')}</ol></section>`;
+	$('#gsHide').addEventListener('click', async () => { box.innerHTML = ''; me.gettingStarted = 'hidden'; try { await api('/api/v1/prefs', { method: 'PUT', body: { gettingStarted: 'hidden' } }); } catch { /* shown again next time */ } });
+}
+
+// ---- Trash: notes and files deleted in the last 30 days (from the history), with Restore ----
+async function viewTrash() {
+	document.title = 'Trash · dnaie_md';
+	const t = await api('/api/v1/trash');
+	main.innerHTML = `<h1 class="page-title">${icon('trash')} Trash</h1>
+	<p class="help">Notes and files deleted in the last ${t.days} days. Restore puts one back where it was. ${t.history ? 'Older ones are still in the history until it is cleared in Settings.' : 'History is off on this install, so deleted notes cannot be brought back.'}</p>
+	<ul class="results trash-list">${t.items.map((x) => `<li><div class="r">${icon(x.kind === 'note' ? 'note' : 'file')}<span class="t">${esc(x.title)}</span><span class="p">${esc(x.path)} · deleted ${fmtDate(x.deletedAt)}${x.by ? ' by ' + esc(x.by) : ''}</span>${x.canRestore ? `<span class="trash-act"><button class="btn small" data-restore="${esc(x.path)}">Restore</button></span>` : '<span class="p">You cannot restore this here</span>'}</div></li>`).join('') || `<li class="empty-state">${icon('trash')}<p><b>The trash is empty.</b></p><p class="muted">When you delete a note it waits here for ${t.days} days.</p></li>`}</ul>`;
+	main.addEventListener('click', async (e) => {
+		const b = e.target.closest('button[data-restore]'); if (!b) return;
+		b.disabled = true;
+		try { const r = await api('/api/v1/trash/restore', { method: 'POST', body: { path: b.dataset.restore } }); toast('Restored'); renderSide(); navigate(noteUrl(r.path)); }
+		catch (err) { b.disabled = false; toast(err.message); }
+	});
 }
 
 async function viewFolder(dir) {
@@ -309,7 +412,7 @@ async function viewFolder(dir) {
 		if (it.hiddenInside) return `<li><div class="r locked">${icon('lock')}<span class="t">${esc(it.name)}</span><span class="p">Private section: only its name is shared</span></div></li>`;
 		if (it.type === 'dir' || it.type === 'section') return `<li><a class="r" href="${folderUrl(it.path)}">${icon(typeIcon(it.type))}<span class="t">${esc(it.name)}</span><span class="p">${it.namesOnly ? 'Private: section names only' : it.count + ' item' + (it.count === 1 ? '' : 's') + (it.mtime ? ' · ' + fmtDate(it.mtime) : '')}</span></a></li>`;
 		return resultRow({ ...it, title: it.title || it.name });
-	}).join('') || '<li class="empty">Empty folder.</li>'}</ul>`;
+	}).join('') || `<li class="empty-state">${icon('folder')}<p><b>This folder is empty.</b></p>${canNew ? `<p><a class="btn primary" href="/new?dir=${encodeURIComponent(dir)}">${icon('plus')} New note here</a></p>` : ''}</li>`}</ul>`;
 }
 
 function lockedCard(n) {
@@ -444,6 +547,7 @@ async function viewNote(p) {
 			${n.editable ? `<a class="btn small" href="/edit/${enc(p)}" title="Edit (E)">${icon('edit')} Edit</a>` : ''}
 			${me.history ? `<a class="btn small" href="/history/${enc(p)}">${icon('history')} History</a>` : ''}
 			<button class="btn small" id="copyPath" title="Copy the path for an AI or a link">${icon('copy')} Copy</button>
+			${me.uid ? `<button class="btn small" id="starBtn" aria-pressed="false" title="Bookmark this note">${icon('star')}<span class="only-wide"> Bookmark</span></button>` : ''}
 		</div></div>
 		${n.daily ? `<nav class="daily-nav" aria-label="Daily notes"><a class="btn small" href="/daily/${n.daily.prev}" rel="prev" title="Previous day">&larr; ${esc(n.daily.prev)}</a><a class="btn small" href="/today">Today</a><a class="btn small" href="/daily/${n.daily.next}" rel="next" title="Next day">${esc(n.daily.next)} &rarr;</a></nav>` : ''}
 		<div class="meta-line">${visChip}${n.readOnly ? `<span class="chip" title="${esc(n.origin || '')}">Copy from ${esc(p.split('/')[1] || 'a source')}, read-only</span>` : ''}<span>Updated ${fmtDate(n.mtime)}</span>${n.count ? `<span class="wc" title="${n.count.characters} characters">${n.count.words} word${n.count.words === 1 ? '' : 's'} · ${n.count.minutes} min read</span>` : `<span>${fmtSize(n.size)}</span>`}${(n.tags || []).map((t) => `<a class="tag" href="/tags/${enc(t)}">#${esc(t)}</a>`).join(' ')}</div>
@@ -451,16 +555,23 @@ async function viewNote(p) {
 		<div class="prose${(n.cssclasses || []).map((c) => ' ' + esc(c)).join('')}" id="noteBody">${n.html}</div>
 	</article>
 	<aside class="note-side" aria-label="About this note">
-		${outline.length > 1 ? `<section class="panel"><h2>On this page</h2><ul>${outline.map((h) => `<li><a class="lv${h.level}" href="#${esc(h.id)}">${esc(h.text)}</a></li>`).join('')}</ul></section>` : ''}
+		${outline.length > 1 ? `<section class="panel outline-panel"><h2>On this page</h2><ul>${outline.map((h) => `<li><a class="lv${h.level}" href="#${esc(h.id)}">${esc(h.text)}</a>${me.uid ? `<button class="icon-btn hstar" data-hid="${esc(h.id)}" data-htext="${esc(h.text)}" aria-label="Bookmark the heading ${esc(h.text)}">${icon('star')}</button>` : ''}</li>`).join('')}</ul></section>` : ''}
 		<section class="panel"><h2>Backlinks (${bl.items.length + bl.privateCount})</h2><ul>${bl.items.map((b) => `<li><a href="${noteUrl(b.path)}">${esc(b.title)}<span class="snip">${esc(b.path)}</span></a>${b.context ? `<p class="ctx">${b.context}</p>` : ''}</li>`).join('')}${bl.privateCount ? `<li class="private-stub">${bl.privateCount === 1 ? 'A private note' : bl.privateCount + ' private notes'} also link${bl.privateCount === 1 ? 's' : ''} here</li>` : ''}${!bl.items.length && !bl.privateCount ? '<li class="empty muted">No notes link here yet.</li>' : ''}</ul></section>
 		<section class="panel" id="outPanel"><h2>Outgoing links</h2><ul><li class="empty muted">Looking…</li></ul></section>
 		<section class="panel" id="unlinkedPanel"><h2>Unlinked mentions</h2><ul><li class="empty muted">Looking…</li></ul></section>
-		<section class="panel"><h2>Links</h2><canvas class="mini-graph" id="miniGraph" aria-label="Notes linked to and from this note"></canvas></section>
+		<section class="panel"><h2>Links <a class="small-link" href="/graph?path=${encodeURIComponent(p)}&amp;depth=2">Open local graph</a></h2><canvas class="mini-graph" id="miniGraph" aria-label="Notes linked to and from this note"></canvas></section>
 		${n.origin ? `<section class="panel"><h2>Source</h2><p class="muted">${esc(n.origin)}</p></section>` : ''}
 	</aside></div>`;
 	$('#copyPath').addEventListener('click', async () => {
 		try { await navigator.clipboard.writeText(location.origin + '/api/v1/raw?path=' + encodeURIComponent(p)); toast('Raw markdown link copied'); } catch { toast(p); }
 	});
+	const star = $('#starBtn');
+	if (star) {
+		const show = (on) => { star.setAttribute('aria-pressed', String(on)); star.querySelector('use').setAttribute('href', `/static/icons.svg?v=${BUILD}#${on ? 'star-on' : 'star'}`); star.title = on ? 'Remove the bookmark' : 'Bookmark this note'; };
+		bookmarks().then((r) => show(r.items.some((b) => b.type === 'note' && b.path === p))).catch(() => {});
+		star.addEventListener('click', async () => { try { show(await bmToggle({ type: 'note', path: p })); } catch (err) { toast(err.message); } });
+	}
+	$('.outline-panel')?.addEventListener('click', async (e) => { const b = e.target.closest('.hstar'); if (!b) return; try { await bmToggle({ type: 'heading', path: p, sub: b.dataset.hid, title: b.dataset.htext }); } catch (err) { toast(err.message); } });
 	if (n.html.includes('<math')) mathCss();
 	fillQueries($('#noteBody')); renderMermaid($('#noteBody')); inlinePdfs($('#noteBody'));
 	// Tasks: the owner (or an editor) ticks them here; the file changes and a history entry is made.
@@ -615,6 +726,7 @@ async function viewSearch() {
 	form.addEventListener('submit', (e) => { e.preventDefault(); go2(); });
 	$('#srSort').addEventListener('change', go2);
 	if (!q) { form.q.focus(); $('#sr').innerHTML = '<p class="muted">Search every note, doc and file name. Locked items are found by name only.</p>'; return; }
+	if (me.uid) { $('.search-opts', main).insertAdjacentHTML('beforeend', `<button class="btn small" id="srStar">${icon('star')} Bookmark this search</button>`); $('#srStar').addEventListener('click', () => bmToggle({ type: 'search', q }).catch((err) => toast(err.message))); }
 	let offset = 0;
 	const sr = $('#sr');
 	const more = async () => {
@@ -652,7 +764,7 @@ function forceGraph(canvas, data, { center = '', mini = false, onGroups } = {}) 
 	const ctx = canvas.getContext('2d');
 	const groups = [...new Set(data.nodes.map((n) => n.group))];
 	onGroups?.(groups.map((g, i) => [g, PALETTE[i % PALETTE.length]]));
-	const nodes = data.nodes.map((n, i) => ({ ...n, x: Math.cos(i * 2.4) * (40 + i * 2), y: Math.sin(i * 2.4) * (40 + i * 2), vx: 0, vy: 0, deg: 0, color: PALETTE[groups.indexOf(n.group) % PALETTE.length] }));
+	const nodes = data.nodes.map((n, i) => ({ ...n, x: Math.cos(i * 2.4) * (40 + i * 2), y: Math.sin(i * 2.4) * (40 + i * 2), vx: 0, vy: 0, deg: 0, color: n.color || PALETTE[groups.indexOf(n.group) % PALETTE.length] }));
 	const byId = new Map(nodes.map((n) => [n.id, n]));
 	const links = data.links.map((l) => ({ s: byId.get(l.s), t: byId.get(l.t) })).filter((l) => l.s && l.t);
 	links.forEach((l) => { l.s.deg++; l.t.deg++; });
@@ -755,15 +867,162 @@ function forceGraph(canvas, data, { center = '', mini = false, onGroups } = {}) 
 	graphs.push(g);
 	return g;
 }
+// Graph filters (2026.12.20): search, orphans, colour groups (tag:#x, path:x or words), local graph with depth.
+// Settings are per person (prefs.graph); the server sends only notes the viewer can see, tags only of readable ones.
+function graphMatch(n, q) {
+	q = String(q || '').trim(); if (!q) return true;
+	const neg = q.startsWith('-'); if (neg) q = q.slice(1);
+	const t = /^tag:#?(.+)$/i.exec(q), pa = /^(?:path|file):(.+)$/i.exec(q);
+	const low = (x) => String(x).toLowerCase();
+	const hit = t ? (n.tags || []).some((x) => low(x) === low(t[1]) || low(x).startsWith(low(t[1]) + '/')) : pa ? low(n.id).includes(low(pa[1])) : low(n.title + ' ' + n.id).includes(low(q));
+	return neg ? !hit : hit;
+}
 async function viewGraph() {
 	document.title = 'Graph · dnaie_md';
-	main.innerHTML = '<h1 class="page-title">Link graph</h1><div class="graph-legend" id="legend"></div><div class="graph-page"><canvas id="bigGraph" aria-label="Graph of linked notes. Tap a dot to open the note."></canvas></div><p class="row"><button class="btn small" id="zin">Zoom in</button> <button class="btn small" id="zout">Zoom out</button> <span class="muted">Drag to move, scroll or use the buttons to zoom, tap a dot to open it.</span></p>';
-	const data = await api('/api/v1/graph');
-	const g = forceGraph($('#bigGraph'), data, { onGroups: (gs) => { $('#legend').innerHTML = gs.map(([n, col]) => `<span><i data-c="${esc(col)}"></i>${esc(n)}</span>`).join('') + `<span>${data.nodes.length} notes · ${data.links.length} links</span>`; $$('#legend i').forEach((i) => { i.style.background = i.dataset.c; }); } });
+	const params = new URLSearchParams(location.search);
+	const center = params.get('path') || '';
+	let gp = { search: '', orphans: false, groups: [], depth: 1 };
+	try { const pr = await api('/api/v1/prefs'); gp = { ...gp, ...(pr.prefs.graph || {}) }; } catch { gp = { ...gp, ...store.get('graph', {}) }; }
+	const depth = Number(params.get('depth')) || gp.depth || 1;
+	main.innerHTML = `<h1 class="page-title">${center ? 'Local graph' : 'Link graph'}</h1>
+		${center ? `<p class="muted">Around <a href="${noteUrl(center)}">${esc(center)}</a> · depth <select id="gDepth" aria-label="Depth">${[1, 2, 3].map((d) => `<option${d === depth ? ' selected' : ''}>${d}</option>`).join('')}</select> · <a href="/graph">Whole graph</a></p>` : ''}
+		<div class="graph-bar"><button class="btn small" id="gFilt" aria-expanded="false" aria-controls="gDrawer">${icon('filter')} Filters and groups</button><div class="graph-legend" id="legend"></div></div>
+		<div class="graph-wrap"><div class="graph-page"><canvas id="bigGraph" aria-label="Graph of linked notes. Tap a dot to open the note."></canvas></div>
+		<aside class="graph-drawer" id="gDrawer" hidden aria-label="Graph filters">
+			<div class="gd-head"><strong>Filters</strong><button class="icon-btn" id="gClose" aria-label="Close filters">${icon('close')}</button></div>
+			<label class="gd-row">Show notes matching<input type="search" id="gSearch" value="${esc(gp.search)}" placeholder="words, tag:#x, path:Folder, -word" autocomplete="off"></label>
+			<label class="gd-check"><input type="checkbox" id="gOrph"${gp.orphans ? ' checked' : ''}${center ? ' disabled' : ''}> Notes without links (orphans)</label>
+			<strong class="gd-sub">Groups</strong><p class="help">The first matching group colours a note.</p>
+			<ul class="gd-groups" id="gGroups"></ul>
+			<p class="row"><button class="btn small" id="gAdd">${icon('plus')} Add a group</button> <button class="btn small" id="gReset">Reset</button></p>
+		</aside></div>
+		<p class="row"><button class="btn small" id="zin">Zoom in</button> <button class="btn small" id="zout">Zoom out</button> <span class="muted">Drag to move, scroll or use the buttons to zoom, tap a dot to open it.</span></p>`;
+	let data = null, g = null, saveT = 0;
+	const load = async () => { data = await api('/api/v1/graph?' + (center ? `path=${encodeURIComponent(center)}&depth=${Number($('#gDepth')?.value || depth)}` : gp.orphans ? 'orphans=1' : '')); };
+	const draw = () => {
+		g?.stop(); graphs = graphs.filter((x) => x !== g);
+		const keep = new Set(data.nodes.filter((n) => n.id === center || graphMatch(n, gp.search)).map((n) => n.id));
+		const linked = new Set(); for (const l of data.links) if (keep.has(l.s) && keep.has(l.t)) { linked.add(l.s); linked.add(l.t); }
+		const nodes = data.nodes.filter((n) => keep.has(n.id) && (gp.orphans || center || linked.has(n.id))).map((n) => { const grp = gp.groups.find((x) => x.q && graphMatch(n, x.q)); return grp ? { ...n, color: grp.color } : n; });
+		const ids = new Set(nodes.map((n) => n.id));
+		const sub = { nodes, links: data.links.filter((l) => ids.has(l.s) && ids.has(l.t)) };
+		g = forceGraph($('#bigGraph'), sub, { center, onGroups: (gs) => {
+			const legend = gp.groups.length ? gp.groups.map((x) => [x.q, x.color]) : gs.slice(0, 12).map(([n, col]) => [n, col]);
+			$('#legend').innerHTML = legend.map(([n, col]) => `<span><i data-c="${esc(col)}"></i>${esc(n)}</span>`).join('') + `<span>${sub.nodes.length} notes · ${sub.links.length} links</span>`;
+			$$('#legend i').forEach((i) => { i.style.background = i.dataset.c; });
+		} });
+	};
+	const save = () => { clearTimeout(saveT); saveT = setTimeout(() => { store.set('graph', gp); api('/api/v1/prefs', { method: 'PUT', body: { graph: gp } }).catch(() => {}); }, 500); };
+	const groupsUi = () => {
+		$('#gGroups').innerHTML = gp.groups.map((x, i) => `<li><input type="color" value="${esc(x.color)}" data-gi="${i}" aria-label="Colour of group ${i + 1}"><input type="text" value="${esc(x.q)}" data-gq="${i}" placeholder="tag:#project" aria-label="Group ${i + 1} query"><button class="icon-btn" data-gx="${i}" aria-label="Remove group ${i + 1}">${icon('close')}</button></li>`).join('') || '<li class="muted">No groups: notes are coloured by top folder.</li>';
+	};
+	groupsUi();
+	await load(); draw();
+	const drawerEl = $('#gDrawer');
+	const openDrawer = (on) => { drawerEl.hidden = !on; $('#gFilt').setAttribute('aria-expanded', String(on)); };
+	$('#gFilt').addEventListener('click', () => openDrawer(drawerEl.hidden));
+	$('#gClose').addEventListener('click', () => openDrawer(false));
+	$('#gSearch').addEventListener('input', () => { gp.search = $('#gSearch').value; draw(); save(); });
+	$('#gOrph').addEventListener('change', async () => { gp.orphans = $('#gOrph').checked; await load(); draw(); save(); });
+	$('#gDepth')?.addEventListener('change', async () => { gp.depth = Number($('#gDepth').value); history.replaceState({}, '', `/graph?path=${encodeURIComponent(center)}&depth=${gp.depth}`); await load(); draw(); save(); });
+	$('#gAdd').addEventListener('click', () => { gp.groups.push({ q: '', color: PALETTE[gp.groups.length % PALETTE.length] }); groupsUi(); $(`[data-gq="${gp.groups.length - 1}"]`)?.focus(); });
+	$('#gReset').addEventListener('click', async () => { gp = { search: '', orphans: false, groups: [], depth: 1 }; $('#gSearch').value = ''; $('#gOrph').checked = false; groupsUi(); await load(); draw(); save(); });
+	$('#gGroups').addEventListener('input', (e) => {
+		const t = e.target;
+		if (t.dataset.gq !== undefined) gp.groups[+t.dataset.gq].q = t.value;
+		else if (t.dataset.gi !== undefined) gp.groups[+t.dataset.gi].color = t.value;
+		else return;
+		draw(); save();
+	});
+	$('#gGroups').addEventListener('click', (e) => { const b = e.target.closest('[data-gx]'); if (!b) return; gp.groups.splice(+b.dataset.gx, 1); groupsUi(); draw(); save(); });
 	$('#zin').addEventListener('click', () => g.zoom(1.3)); $('#zout').addEventListener('click', () => g.zoom(0.77));
 }
 
+// ---- Calendar (2026.12.20): daily notes, weekly/monthly notes and tasks due, one month at a time ----
+async function viewCalendar() {
+	document.title = 'Calendar · dnaie_md';
+	const params = new URLSearchParams(location.search);
+	const today = localIso();
+	const month = /^\d{4}-\d{2}$/.test(params.get('m') || '') ? params.get('m') : today.slice(0, 7);
+	const r = await api(`/api/v1/calendar?month=${month}&today=${today}`);
+	const [y, mo] = r.month.split('-').map(Number);
+	const shift = (n) => { const d = new Date(y, mo - 1 + n, 1); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`; };
+	const first = new Date(y, mo - 1, 1), days = new Date(y, mo, 0).getDate();
+	const lead = (first.getDay() + 6) % 7; // weeks start on Monday
+	const iso = (d) => `${r.month}-${String(d).padStart(2, '0')}`;
+	const weekKeys = Object.keys(r.weeks);
+	let cells = '';
+	const rows = Math.ceil((lead + days) / 7);
+	for (let w = 0; w < rows; w++) {
+		const wk = weekKeys[w];
+		cells += `<div class="cal-week">${wk && r.weeks[wk] ? `<a href="${noteUrl(r.weeks[wk])}" title="Weekly note">${esc(wk.slice(5))}</a>` : `<span>${esc(wk ? wk.slice(5) : '')}</span>`}</div>`;
+		for (let c = 0; c < 7; c++) {
+			const d = w * 7 + c - lead + 1;
+			if (d < 1 || d > days) { cells += '<div class="cal-day out"></div>'; continue; }
+			const k = iso(d), info = r.days[k] || {};
+			const label = `${d}${info.note ? ', daily note' : ''}${info.tasks ? `, ${info.tasks} task${info.tasks === 1 ? '' : 's'} due` : ''}`;
+			cells += `<a class="cal-day${k === r.today ? ' today' : ''}${info.note ? ' has-note' : ''}" href="/daily/${k}" aria-label="${esc(label)}"${k === r.today ? ' aria-current="date"' : ''}><span class="cal-n">${d}</span>${info.note ? '<i class="cal-dot" aria-hidden="true"></i>' : ''}${info.tasks ? `<span class="cal-tasks" aria-hidden="true">${info.tasks}</span>` : ''}</a>`;
+		}
+	}
+	const title = first.toLocaleDateString(undefined, { month: 'long', year: 'numeric' });
+	main.innerHTML = `<h1 class="page-title">Calendar</h1>
+		<div class="cal-bar"><a class="btn small" href="/calendar?m=${shift(-1)}" aria-label="Previous month">&larr;</a><h2 class="cal-title">${esc(title)}</h2><a class="btn small" href="/calendar?m=${shift(1)}" aria-label="Next month">&rarr;</a>
+		<a class="btn small" href="/calendar">This month</a>${r.monthNote ? `<a class="btn small" href="${noteUrl(r.monthNote)}">Month note</a>` : ''}<a class="btn small" href="/today">Today's note</a></div>
+		<div class="cal-grid" role="grid" aria-label="${esc(title)}"><div class="cal-h">Wk</div>${['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((d) => `<div class="cal-h">${d}</div>`).join('')}${cells}</div>
+		<p class="muted small">A dot = a daily note; a number = open tasks due (📅). Tap a day to open or start its note.</p>`;
+}
+
+// ---- Tasks page (2026.12.20) ----
+async function viewTasks() {
+	document.title = 'Tasks · dnaie_md';
+	const params = new URLSearchParams(location.search);
+	const status = ['open', 'done', 'all'].includes(params.get('status')) ? params.get('status') : 'open';
+	const qq = params.get('q') || '';
+	const r = await api(`/api/v1/tasks?status=${status}&today=${localIso()}${qq ? '&q=' + encodeURIComponent(qq) : ''}`);
+	const tab = (s, l) => `<a class="btn small${s === status ? ' primary' : ''}" href="/tasks?status=${s}${qq ? '&q=' + encodeURIComponent(qq) : ''}"${s === status ? ' aria-current="page"' : ''}>${l}</a>`;
+	const chip = (t) => [t.due ? `<span class="chip${!t.done && t.due < r.today ? ' bad' : ''}" title="Due">📅 ${esc(t.due)}${!t.done && t.due < r.today ? ' · overdue' : ''}</span>` : '', t.scheduled ? `<span class="chip" title="Scheduled">⏳ ${esc(t.scheduled)}</span>` : '', t.completed ? `<span class="chip ok" title="Done">✅ ${esc(t.completed)}</span>` : '', t.priority ? `<span class="chip">${esc(t.priority)}</span>` : ''].join('');
+	main.innerHTML = `<h1 class="page-title">Tasks</h1>
+		<div class="task-bar"><nav class="row" aria-label="Show">${tab('open', 'Open')}${tab('done', 'Done')}${tab('all', 'All')}</nav>
+		<form class="search-box small" role="search" id="tkForm"><input type="search" name="q" value="${esc(qq)}" placeholder="Filter tasks" aria-label="Filter tasks"></form></div>
+		<p class="muted">${r.total} task${r.total === 1 ? '' : 's'} in ${r.groups.length} note${r.groups.length === 1 ? '' : 's'}. Add a due date with 📅 YYYY-MM-DD.</p>
+		<div id="tkList">${r.groups.map((g, gi) => `<section class="task-group"><h2><a href="${noteUrl(g.path)}">${esc(g.title)}</a> <small class="muted">${esc(g.path)}</small></h2><ul class="task-list">${g.items.map((t) => `<li class="task-item" data-status="${esc(t.status)}"><label><input type="checkbox" class="task" data-g="${gi}" data-index="${t.index}" data-line="${t.line}"${t.done ? ' checked' : ''}${g.writable ? '' : ' disabled'} aria-label="${esc(t.text)}"> <span class="tk-text">${esc(t.text) || '<em class="muted">(empty)</em>'}</span></label> ${chip(t)}</li>`).join('')}</ul></section>`).join('') || `<p class="empty muted">${status === 'done' ? 'No finished tasks yet.' : 'No open tasks. Nice.'}</p>`}</div>`;
+	$('#tkForm').addEventListener('submit', (e) => { e.preventDefault(); const v = e.target.q.value.trim(); navigate(`/tasks?status=${status}${v ? '&q=' + encodeURIComponent(v) : ''}`, { replace: true }); });
+	$('#tkList').addEventListener('change', async (e) => {
+		const box = e.target.closest('input.task[data-g]'); if (!box) return;
+		const g = r.groups[+box.dataset.g]; box.disabled = true;
+		try {
+			const x = await api('/api/v1/note/task', { method: 'POST', body: { path: g.path, index: Number(box.dataset.index), line: Number(box.dataset.line), baseHash: g.hash, done: box.checked } });
+			g.hash = x.hash; box.closest('li')?.setAttribute('data-status', x.status);
+		} catch (err) { box.checked = !box.checked; toast(err.status === 409 ? 'This note changed elsewhere; reload to see it' : err.message); }
+		box.disabled = false;
+	});
+}
+
+// ---- Bookmarks (2026.12.20): per person, in the side panel ----
+let bmCache = null;
+async function bookmarks(force = false) { if (!bmCache || force) bmCache = await api('/api/v1/bookmarks'); return bmCache; }
+const bmRaw = (b) => (b.type === 'search' ? { type: 'search', q: b.q, title: b.title === b.q ? '' : b.title, group: b.group } : { type: b.type, path: b.path, sub: b.sub || '', group: b.group, title: b.type === 'heading' ? b.title : '' });
+async function bmSave(items, extra = {}) { bmCache = await api('/api/v1/bookmarks', { method: 'POST', body: { items, ...extra } }); if (sideTab === 'bookmarks') renderSide(); return bmCache; }
+async function bmToggle(entry) {
+	const cur = (await bookmarks()).items;
+	const same = (b) => b.type === entry.type && (entry.type === 'search' ? b.q === entry.q : b.path === entry.path && (b.sub || '') === (entry.sub || ''));
+	const on = cur.some(same);
+	await bmSave((on ? cur.filter((b) => !same(b)) : cur).filter((b) => !b.missing).map(bmRaw), on ? {} : { add: entry });
+	toast(on ? 'Bookmark removed' : 'Bookmarked'); return !on;
+}
+const bmHref = (b) => (b.type === 'search' ? '/search?q=' + encodeURIComponent(b.q) : b.type === 'folder' ? folderUrl(b.path) : noteUrl(b.path) + (b.sub ? '#' + encodeURIComponent(b.sub) : ''));
+async function bookmarksHtml() {
+	const r = await bookmarks(true);
+	const groups = new Map();
+	for (const b of r.items) { const k = b.group || ''; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(b); }
+	const row = (b) => `<li class="bm-row">${b.missing ? `<span class="muted">${esc(b.title)}</span>` : `<a href="${bmHref(b)}">${icon(b.type === 'search' ? 'search' : b.type === 'folder' ? 'folder' : 'note', 'ico')}${esc(b.title)}</a>`}<button class="icon-btn" data-bmx="${b.i}" aria-label="Remove bookmark ${esc(b.title)}">${icon('close')}</button></li>`;
+	return (r.items.length ? [...groups].map(([gname, list]) => (gname ? `<li class="bm-group">${esc(gname)}</li>` : '') + list.map(row).join('')).join('') : '<li class="muted pad">No bookmarks yet. Use the star on a note, a heading or a search.</li>')
+		+ (r.canImport ? '<li class="pad"><button class="btn small" id="bmImport">Import from Obsidian</button></li>' : '');
+}
 // ---- Editor ----
+const dirOf = (x) => (x.includes('/') ? x.split('/').slice(0, -1).join('/') : '');
+const titleOf = (x) => x.split('/').pop().replace(/\.md$/i, '');
+const safeName = (t) => String(t || '').replace(/[\\/:*?"<>|#^[\]]+/g, ' ').replace(/\s+/g, ' ').trim().replace(/^\.+/, '').slice(0, 120);
 async function viewEdit(p) {
 	const params = new URLSearchParams(location.search);
 	let n = null, content = '', path = p;
@@ -776,41 +1035,54 @@ async function viewEdit(p) {
 		const title = (params.get('title') || '').trim();
 		const dir = params.get('dir') || 'Notes';
 		path = `${dir}/${(title || 'Untitled').replace(/[\\/:*?"<>|#^[\]]+/g, ' ').trim() || 'Untitled'}.md`;
-		content = title ? `# ${title}\n\n` : '';
+		content = '';
 	}
 	const restore = sessionStorage.getItem('restore:' + p);
 	if (restore !== null) { content = restore; sessionStorage.removeItem('restore:' + p); }
-	const draftKey = 'draft:' + (p || 'new');
+	let draftKey = 'draft:' + (p || 'new');
 	const draft = store.get(draftKey);
 	document.title = (p ? 'Edit ' + (n?.title || p) : 'New note') + ' · dnaie_md';
 	main.innerHTML = `<div class="editor">
 		${p ? crumbs(p) : ''}
-		<div class="ed-path"><label for="edPath">${p ? 'File' : 'Save as (folder/name.md)'}</label><input id="edPath" value="${esc(path)}" ${p ? 'readonly' : ''} spellcheck="false" autocapitalize="off">${p ? '<button class="btn small" id="edMove">Move or rename</button>' : ''}</div>
+		<div class="ed-head">
+			<input id="edTitle" class="ed-title" value="${esc(p || (params.get('title') || '').trim() ? titleOf(path) : '')}" placeholder="Untitled" aria-label="Title (the file name)" autocomplete="off" spellcheck="true" maxlength="120">
+			<div class="ed-where">
+				<span class="ed-loc" id="edLoc"><span class="muted">${icon('folder')}</span>
+				${p ? `<span class="ed-folder" id="edFolderName">${esc(dirOf(path) || 'Top level')}</span><button class="btn small" id="edMove" title="Move to another folder or rename">Move</button>`
+					: `<input id="edFolder" class="ed-folder-in" value="${esc(dirOf(path))}" list="edFolders" placeholder="Top level" aria-label="Folder" autocapitalize="off" spellcheck="false"><datalist id="edFolders"></datalist>`}</span>
+				<input type="hidden" id="edPath" value="${esc(path)}">
+				<span class="save-state" id="edState" role="status" aria-live="polite">${p ? `${icon('check')} Saved` : 'New note: it saves itself as you type'}</span>
+				<span class="ed-actions">
+					<button class="btn small only-narrow" id="edPrev" aria-pressed="false">Preview</button>
+					${p ? `<button class="btn small danger" id="edDel" title="Move to the Trash">${icon('trash')}<span class="only-wide"> Delete</span></button>` : ''}
+					<a class="btn small" href="${p ? noteUrl(p) : '/'}" id="edCancel" title="Close the editor">Close</a>
+					<button class="btn small primary" id="edSave" title="Save and show the note (Ctrl S)">Done</button>
+				</span>
+			</div>
+		</div>
 		<div class="ed-bar" role="toolbar" aria-label="Formatting">
-			<button class="fmt" data-f="b" title="Bold (Ctrl B)" aria-label="Bold">B</button>
+			<button class="fmt" data-f="b" title="Bold (Ctrl B)" aria-label="Bold"><b>B</b></button>
 			<button class="fmt" data-f="i" title="Italic (Ctrl I)" aria-label="Italic"><i>I</i></button>
-			<button class="fmt" data-f="h" title="Heading" aria-label="Heading">H</button>
-			<button class="fmt" data-f="w" title="Link to a note" aria-label="Link to a note">[[ ]]</button>
-			<button class="fmt" data-f="t" title="Task" aria-label="Task">&#9744;</button>
-			<button class="fmt" data-f="c" title="Code" aria-label="Code">&lt;/&gt;</button>
-			<button class="fmt" data-f="q" title="Callout" aria-label="Callout">!</button>
-			<button class="fmt" data-f="ul" title="Bullet list" aria-label="Bullet list">&bull;</button>
-			<button class="fmt" data-f="ol" title="Numbered list" aria-label="Numbered list">1.</button>
-			<button class="fmt" data-f="in" title="Indent" aria-label="Indent">&rarr;</button>
-			<button class="fmt" data-f="out" title="Outdent" aria-label="Outdent">&larr;</button>
-			<button class="fmt" data-f="link" title="Web link" aria-label="Web link">( )</button>
-			<button class="fmt" data-f="tag" title="Tag" aria-label="Tag">#</button>
-			<button class="fmt" data-f="date" title="Today's date" aria-label="Insert today's date">D</button>
-			<button class="fmt" data-f="undo" title="Undo" aria-label="Undo">&#8630;</button>
-			<button class="fmt" data-f="redo" title="Redo" aria-label="Redo">&#8631;</button>
-			<button class="fmt" data-f="tpl" title="Insert a template" aria-label="Insert a template">{ }</button>
-			<button class="fmt" data-f="rec" title="Record audio" aria-label="Record audio" aria-pressed="false">${icon('mic')}</button>
-			<button class="fmt" data-f="img" title="Attach an image, audio, video or PDF (or paste / drop one)" aria-label="Attach a file">${icon('image')}</button><input type="file" id="edFile" accept="image/png,image/jpeg,image/gif,image/webp,image/avif,audio/*,video/mp4,video/webm,video/quicktime,application/pdf" hidden>
-			<span class="sp"></span>
-			<button class="btn small only-narrow" id="edPrev" aria-pressed="false">Preview</button>
-			${p ? '<button class="btn small danger" id="edDel">Delete</button>' : ''}
-			<a class="btn small" href="${p ? noteUrl(p) : '/'}" id="edCancel">Cancel</a>
-			<button class="btn small primary" id="edSave" title="Save (Ctrl S)">Save</button>
+			<button class="fmt" data-f="h" title="Heading (press again for a smaller one)" aria-label="Heading">H</button>
+			<button class="fmt" data-f="ul" title="Bullet list" aria-label="Bullet list">${icon('list')}</button>
+			<button class="fmt" data-f="t" title="Checklist" aria-label="Checklist">${icon('checklist')}</button>
+			<button class="fmt" data-f="link" title="Link (Ctrl K in the text)" aria-label="Add a link">${icon('link')}</button>
+			<button class="fmt" data-f="img" title="Add a picture or file (or paste / drop one)" aria-label="Add a picture or file">${icon('image')}</button><input type="file" id="edFile" accept="image/png,image/jpeg,image/gif,image/webp,image/avif,image/svg+xml,image/x-icon,.svg,.ico,audio/*,video/mp4,video/webm,video/quicktime,application/pdf" hidden>
+			<button class="fmt" data-f="undo" title="Undo (Ctrl Z)" aria-label="Undo">${icon('undo')}</button>
+			<button class="fmt" data-f="redo" title="Redo (Ctrl Y)" aria-label="Redo">${icon('redo')}</button>
+			<button class="fmt fmt-more" id="edMoreBtn" title="More formatting" aria-label="More formatting" aria-expanded="false" aria-controls="edMore">${icon('dots')}</button>
+			<span class="ed-more" id="edMore" hidden>
+				<button class="fmt" data-f="w" title="Link to another note" aria-label="Link to a note">[[ ]]</button>
+				<button class="fmt" data-f="ol" title="Numbered list" aria-label="Numbered list">1.</button>
+				<button class="fmt" data-f="q" title="Callout box" aria-label="Callout">!</button>
+				<button class="fmt" data-f="c" title="Code" aria-label="Code">&lt;/&gt;</button>
+				<button class="fmt" data-f="in" title="Indent" aria-label="Indent">&rarr;</button>
+				<button class="fmt" data-f="out" title="Outdent" aria-label="Outdent">&larr;</button>
+				<button class="fmt" data-f="tag" title="Tag" aria-label="Tag">#</button>
+				<button class="fmt" data-f="date" title="Today's date" aria-label="Insert today's date">D</button>
+				<button class="fmt" data-f="tpl" title="Insert a template" aria-label="Insert a template">{ }</button>
+				<button class="fmt" data-f="rec" title="Record audio" aria-label="Record audio" aria-pressed="false">${icon('mic')}</button>
+			</span>
 		</div>
 		<div class="ed-status" id="edStatus" role="status"></div><div class="ed-count" id="edCount" aria-live="off"></div>
 		<details class="props-ed" id="edProps"><summary>Properties <span class="muted" id="edPropsN"></span></summary><div id="edPropsBody"></div>
@@ -819,12 +1091,28 @@ async function viewEdit(p) {
 	</div>`;
 	const ta = $('#edText'), status = $('#edStatus');
 	let dirty = false, saving = false;
+	// ---- Autosave: a few seconds after typing stops, and when leaving. The text also stays on this device as a draft
+	// until the server has it, so nothing typed is lost (offline, closed tab, error). ----
+	let touched = false, pendingRestore = restore !== null;
+	let lastSaved = p ? n.markdown : null, autoT = 0, retryT = 0, blocked = '', titleTyped = !!(params.get('title') || '').trim(), chain = Promise.resolve(true);
+	const setState = (kind, html) => {
+		const el = $('#edState'); if (!el) return;
+		el.className = 'save-state ' + kind;
+		el.innerHTML = kind === 'saved' ? `${icon('check')} Saved${html ? ' · ' + html : ''}` : kind === 'saving' ? 'Saving…' : kind === 'dirty' ? 'Editing…' : html;
+	};
 	if (draft && draft.content !== content && draft.at > (n?.mtime || 0)) {
 		status.innerHTML = `Unsaved changes from ${fmtDate(draft.at)} were found. <button class="btn small" id="edRestore">Restore them</button> <button class="btn small" id="edDiscard">Discard</button>`;
 		$('#edRestore').addEventListener('click', () => { ta.value = draft.content; ta.dispatchEvent(new Event('input')); dirty = true; status.textContent = 'Draft restored (not saved yet).'; preview(); });
 		$('#edDiscard').addEventListener('click', () => { store.del(draftKey); status.textContent = ''; });
 	}
-	leaveGuard = async () => !dirty || (await confirmDialog('Leave without saving?', 'Your changes are kept as a draft on this device.', [{ label: 'Keep editing', value: false }, { label: 'Leave', value: true, primary: true }]));
+	leaveGuard = async () => {
+		clearTimeout(autoT);
+		if (!dirty || (!p && (!ta.value.trim() || !touched))) return true;
+		// An old version opened from History is only saved if the person says so (Done), not just by leaving.
+		if (pendingRestore) return !!(await confirmDialog('Leave without restoring?', 'The old version has not been saved. Press Done to restore it.', [{ label: 'Keep editing', value: false }, { label: 'Leave', value: true, primary: true }]));
+		if (await persist({})) return true;
+		return !!(await confirmDialog('Leave without saving?', 'Your changes are kept as a draft on this device.', [{ label: 'Keep editing', value: false }, { label: 'Leave', value: true, primary: true }]));
+	};
 	window.onbeforeunload = () => (dirty ? true : undefined);
 	let pt = 0, lastFm = null;
 	const fmBlock = () => (/^\uFEFF?---\r?\n[\s\S]*?\r?\n(?:---|\.\.\.)(?:\r?\n|$)/.exec(ta.value) || [''])[0];
@@ -924,6 +1212,10 @@ async function viewEdit(p) {
 		dirty = true; preview(); showCount();
 		clearTimeout(dt); dt = setTimeout(() => store.set(draftKey, { content: ta.value, at: Date.now() }), 800);
 		autocomplete();
+		if (pendingRestore && !touched) return;
+		pendingRestore = false;
+		if (!blocked) setState('dirty');
+		clearTimeout(autoT); autoT = setTimeout(() => persist({ auto: true }), 1800);
 	});
 	$('#edPrev')?.addEventListener('click', (e) => { const on = $('#edPanes').classList.toggle('preview'); e.currentTarget.setAttribute('aria-pressed', String(on)); e.currentTarget.textContent = on ? 'Write' : 'Preview'; preview(); });
 	const wrap = (a, b = a, ph = '') => {
@@ -932,12 +1224,45 @@ async function viewEdit(p) {
 		ta.focus(); ta.dispatchEvent(new Event('input'));
 	};
 	const linePrefix = (pre) => { const s = ta.selectionStart; const ls = ta.value.lastIndexOf('\n', s - 1) + 1; ta.setRangeText(pre, ls, ls, 'end'); ta.focus(); ta.dispatchEvent(new Event('input')); };
-	$$('.fmt').forEach((b) => b.addEventListener('click', () => ({
-		b: () => wrap('**', '**', 'bold'), i: () => wrap('*', '*', 'italic'), h: () => linePrefix('## '), w: () => wrap('[[', ']]', 'Note name'),
-		t: () => linePrefix('- [ ] '), c: () => wrap('`', '`', 'code'), q: () => linePrefix('> [!note] '), img: () => $('#edFile').click(), tpl: () => insertTemplate(),
-		ul: () => linePrefix('- '), ol: () => linePrefix('1. '), in: () => indent(1), out: () => indent(-1), link: () => wrap('[', '](https://)', 'text'), tag: () => wrap('#', '', ''),
+	$$('.fmt[data-f]').forEach((b) => b.addEventListener('click', () => ({
+		b: () => wrap('**', '**', 'bold'), i: () => wrap('*', '*', 'italic'), h: () => heading(), w: () => wrap('[[', ']]', 'Note name'),
+		t: () => toggleLines(/^(\s*)[-*+] \[[ xX]\] /, '- [ ] '), c: () => wrap('`', '`', 'code'), q: () => linePrefix('> [!note] '), img: () => $('#edFile').click(), tpl: () => insertTemplate(),
+		ul: () => toggleLines(/^(\s*)[-*+] (?!\[[ xX]\] )/, '- '), ol: () => toggleLines(/^(\s*)\d+[.)] /, '1. '), in: () => indent(1), out: () => indent(-1), link: () => linkDialog(), tag: () => wrap('#', '', ''),
 		date: () => wrap(localIso(), '', ''), undo: () => undoRedo(-1), redo: () => undoRedo(1), rec: () => record(),
 	})[b.dataset.f]()));
+	// Lists and checklists toggle on every selected line (a bullet becomes a checklist item and back).
+	const lineRange = () => { const s0 = ta.value.lastIndexOf('\n', ta.selectionStart - 1) + 1; let e0 = ta.value.indexOf('\n', ta.selectionEnd > ta.selectionStart && ta.value[ta.selectionEnd - 1] === '\n' ? ta.selectionEnd - 1 : ta.selectionEnd); if (e0 < 0) e0 = ta.value.length; return [s0, e0]; };
+	const toggleLines = (re, pre) => {
+		const [s0, e0] = lineRange(); const lines = ta.value.slice(s0, e0).split('\n');
+		const all = lines.every((l) => !l.trim() || re.test(l));
+		const out = lines.map((l) => { if (!l.trim() && lines.length > 1) return l; if (all) return l.replace(re, '$1'); const ind = /^\s*/.exec(l)[0]; return ind + pre + l.slice(ind.length).replace(/^([-*+] (\[[ xX]\] )?|\d+[.)] )/, ''); }).join('\n');
+		ta.setRangeText(out, s0, e0, 'end'); ta.focus(); ta.dispatchEvent(new Event('input'));
+	};
+	// Heading: none → big (##) → smaller (###) → none.
+	const heading = () => {
+		const [s0] = lineRange(); let e0 = ta.value.indexOf('\n', s0); if (e0 < 0) e0 = ta.value.length;
+		const l = ta.value.slice(s0, e0), m = /^(#{1,6}) /.exec(l);
+		const next = !m ? '## ' : m[1].length === 2 ? '### ' : m[1].length === 1 ? '## ' : '';
+		ta.setRangeText(next + l.replace(/^#{1,6} /, ''), s0, e0, 'end'); ta.focus(); ta.dispatchEvent(new Event('input'));
+	};
+	// Link: a small form (text + web address or note name) instead of typing markdown.
+	const linkDialog = () => {
+		const s0 = ta.selectionStart, e0 = ta.selectionEnd, sel = ta.value.slice(s0, e0);
+		const m = openModal(`<h2>Add a link</h2><label class="fld">Text to show<input id="lkText" value="${esc(sel)}" placeholder="e.g. the plan"></label><label class="fld">Web address or note name<input id="lkTo" list="lkNotes" placeholder="https://… or a note's name" autocapitalize="off" spellcheck="false"></label><datalist id="lkNotes"></datalist><p class="help">A web address opens that page; a note's name links to the note (it is created when you open the link, if it doesn't exist yet).</p><div class="actions"><button class="btn" id="lkC">Cancel</button><button class="btn primary" id="lkOk">Add link</button></div>`, { cls: 'dialog', label: 'Add a link' });
+		const to = $('#lkTo', m.box); (sel ? to : $('#lkText', m.box)).focus();
+		to.addEventListener('input', async () => { const q = to.value.trim(); if (!q || /^(https?:|www\.)/i.test(q)) return; try { const r = await api('/api/v1/switch?q=' + encodeURIComponent(q)); $('#lkNotes', m.box).innerHTML = (r.items || []).filter((x) => !x.kind || x.kind === 'note').slice(0, 12).map((x) => `<option value="${esc(x.path.split('/').pop().replace(/\.md$/i, ''))}">${esc(x.title)}</option>`).join(''); } catch { /* typing on */ } });
+		const ok = () => {
+			const text = $('#lkText', m.box).value.trim(); let dest = to.value.trim(); if (!dest) { to.focus(); return; }
+			const web = /^(https?:\/\/|mailto:|www\.)/i.test(dest) || /^[\w-]+(\.[\w-]+)+(\/\S*)?$/.test(dest) && !/\s/.test(dest);
+			if (web && !/^(https?:|mailto:)/i.test(dest)) dest = 'https://' + dest;
+			const md = web ? `[${(text || dest).replace(/[[\]]/g, '')}](${dest.replace(/[()\s]/g, (c) => encodeURIComponent(c))})` : `[[${dest.replace(/[[\]|]/g, '')}${text && text !== dest ? '|' + text.replace(/[[\]|]/g, '') : ''}]]`;
+			m.close(); ta.focus(); ta.setRangeText(md, s0, e0, 'end'); ta.dispatchEvent(new Event('input'));
+		};
+		$('#lkC', m.box).addEventListener('click', () => m.close()); $('#lkOk', m.box).addEventListener('click', ok);
+		m.box.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); ok(); } });
+	};
+	$('#edMoreBtn')?.addEventListener('click', (e) => { const box = $('#edMore'); box.hidden = !box.hidden; e.currentTarget.setAttribute('aria-expanded', String(!box.hidden)); store.set('edMore', !box.hidden); });
+	if (store.get('edMore', false)) { $('#edMore').hidden = false; $('#edMoreBtn').setAttribute('aria-expanded', 'true'); }
 	// Indent / outdent the current line(s) by a tab.
 	const indent = (dir) => {
 		const s0 = ta.value.lastIndexOf('\n', ta.selectionStart - 1) + 1; let e0 = ta.value.indexOf('\n', ta.selectionEnd); if (e0 < 0) e0 = ta.value.length;
@@ -999,7 +1324,7 @@ async function viewEdit(p) {
 	}, true);
 	ta.addEventListener('blur', () => setTimeout(smHide, 150));
 	// Images: upload (button, paste or drop) and insert an embed where the cursor is.
-	const TYPES = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp', 'image/avif': 'avif', 'audio/mpeg': 'mp3', 'audio/mp4': 'm4a', 'audio/x-m4a': 'm4a',
+	const TYPES = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp', 'image/avif': 'avif', 'image/svg+xml': 'svg', 'image/x-icon': 'ico', 'image/vnd.microsoft.icon': 'ico', 'audio/mpeg': 'mp3', 'audio/mp4': 'm4a', 'audio/x-m4a': 'm4a',
 		'audio/ogg': 'ogg', 'audio/wav': 'wav', 'audio/x-wav': 'wav', 'audio/flac': 'flac', 'audio/webm': 'webm', 'video/webm': 'webm', 'video/mp4': 'mp4', 'video/quicktime': 'mov', 'application/pdf': 'pdf' };
 	const upload = async (file, opts = {}) => {
 		const { pasted = false } = opts;
@@ -1014,7 +1339,7 @@ async function viewEdit(p) {
 			const j = await r.json().catch(() => ({}));
 			if (!r.ok) throw new Error(j.error || 'Upload failed (' + r.status + ')');
 			const s = ta.selectionStart; ta.setRangeText(j.embed + '\n', s, ta.selectionEnd, 'end'); ta.focus(); ta.dispatchEvent(new Event('input'));
-			status.textContent = 'Added ' + j.path + ' (saved with the note when you save)';
+			status.textContent = 'Added ' + j.path;
 		} catch (e) { status.textContent = ''; toast(e.message); }
 	};
 	$('#edFile').addEventListener('change', (e) => { for (const f of e.target.files) upload(f); e.target.value = ''; });
@@ -1030,26 +1355,102 @@ async function viewEdit(p) {
 		if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') { e.preventDefault(); wrap('**'); }
 		if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'i') { e.preventDefault(); wrap('*'); }
 	});
-	const save = async ({ allowRedact = false, force = false } = {}) => {
-		if (saving) return; saving = true; $('#edSave').disabled = true; status.textContent = 'Saving…';
-		const target = $('#edPath').value.trim().replace(/^\/+/, '');
+	// One save at a time, in order. auto = from typing (no dialogs; a secret or a conflict waits for the person).
+	const persist = (o) => (chain = chain.then(() => persistNow(o), () => persistNow(o)));
+	async function persistNow({ allowRedact = false, force = false, auto = false } = {}) {
+		clearTimeout(retryT);
+		if (!document.body.contains(ta) || !$('#edPath')) return false; // the editor was left meanwhile
+		const text = ta.value, target = $('#edPath').value.trim().replace(/^\/+/, '');
+		if (p && text === lastSaved && !force) { dirty = false; store.del(draftKey); setState('saved'); return true; }
+		if (auto && (blocked || (!p && (!text.trim() || !touched)))) return false;
+		setState('saving'); saving = true;
 		try {
-			const r = await api('/api/v1/note', { method: 'PUT', body: { path: target, content: ta.value, baseHash: force ? undefined : (n?.hash ?? ''), allowRedact } });
-			dirty = false; store.del(draftKey); window.onbeforeunload = null; leaveGuard = null;
-			toast(r.redacted ? `Saved; ${r.redacted} secret-looking string${r.redacted === 1 ? ' was' : 's were'} redacted` : 'Saved');
-			navigate(noteUrl(r.path));
+			const r = await api('/api/v1/note', { method: 'PUT', body: { path: target, content: text, baseHash: force ? undefined : (n?.hash ?? ''), allowRedact, autosave: auto } });
+			saving = false; blocked = ''; lastSaved = text; n = { ...(n || {}), hash: r.hash };
+			if (!p) becameNote(r.path);
+			if (ta.value === text) { dirty = false; store.del(draftKey); window.onbeforeunload = null; }
+			setState('saved', r.redacted ? `${r.redacted} secret-looking part${r.redacted === 1 ? '' : 's'} replaced by [REDACTED]` : '');
+			if (r.redacted && ta.value === text) { const fresh = await api('/api/v1/raw?path=' + encodeURIComponent(p), { raw: true }).catch(() => null); if (fresh !== null && ta.value === text) { ta.value = fresh; lastSaved = fresh; ta.dispatchEvent(new Event('input')); dirty = false; clearTimeout(autoT); setState('saved'); } }
+			return true;
 		} catch (e) {
-			saving = false; $('#edSave').disabled = false; status.textContent = '';
+			saving = false;
 			if (e.status === 422 && e.data?.secrets) {
+				blocked = 'secret';
+				if (auto) { setState('warn', `Not saved yet: it looks like a password or key is in it. <button class="btn small" id="edReview">Review</button>`); $('#edReview')?.addEventListener('click', () => persist({})); return false; }
 				const ok = await confirmDialog('This looks like it has secrets', `${e.data.secrets} string${e.data.secrets === 1 ? '' : 's'} look like keys or passwords. Notes are readable by AI tools, so they are saved with those parts replaced by [REDACTED].`, [{ label: 'Keep editing', value: false }, { label: 'Save redacted', value: true, primary: true }]);
-				if (ok) save({ allowRedact: true, force });
-			} else if (e.status === 409) {
-				const ch = await confirmDialog('Changed somewhere else', 'This note was saved elsewhere since you opened it. Your text is kept as a draft on this device.', [{ label: 'Keep editing', value: 'stay' }, { label: 'Overwrite with mine', value: 'force', primary: true }]);
-				if (ch === 'force') save({ allowRedact, force: true });
-			} else status.innerHTML = `<span class="err">${esc(e.message)}</span>`;
+				if (ok) { blocked = ''; return persistNow({ allowRedact: true, force }); }
+				setState('warn', 'Not saved yet: remove the password or key, or save it redacted.'); return false;
+			}
+			if (e.status === 409 && !p && !titleTyped && e.data?.conflict) {
+				// "Untitled" is taken: use "Untitled 2", "Untitled 3", …
+				const base = titleOf(target).replace(/ \d+$/, ''), m2 = / (\d+)$/.exec(titleOf(target));
+				setTitlePath(`${base} ${m2 ? Number(m2[1]) + 1 : 2}`);
+				return persistNow({ allowRedact, force, auto });
+			}
+			if (e.status === 409) {
+				blocked = 'conflict';
+				if (!p) { setState('warn', 'A note with this title is already in this folder: pick another title.'); blocked = ''; return false; }
+				const ch = await confirmDialog('Changed somewhere else', 'This note was saved elsewhere (another tab, person or AI) since you opened it. Your text is kept as a draft on this device.', [{ label: 'Keep editing', value: 'stay' }, { label: 'Overwrite with mine', value: 'force', primary: true }]);
+				if (ch === 'force') { blocked = ''; return persistNow({ allowRedact, force: true }); }
+				setState('warn', 'Not saved: it changed somewhere else. <button class="btn small" id="edForce">Save mine anyway</button>'); $('#edForce')?.addEventListener('click', () => { blocked = ''; persist({ force: true }); });
+				return false;
+			}
+			if (e.status === 403 || e.status === 400 || e.status === 413 || e.status === 507) { setState('warn', esc(e.message)); return false; }
+			setState('warn', `${navigator.onLine === false ? 'Offline' : 'Not saved yet'}: your text is kept on this device and will be saved when the connection is back.`);
+			if (auto) retryT = setTimeout(() => persist({ auto: true }), 15000);
+			return false;
 		}
+	}
+	let closing = false;
+	const done = async () => {
+		if (closing) return; // Ctrl S reaches both the Live Preview editor and the page
+		clearTimeout(autoT); closing = true;
+		if (!p && !ta.value.trim() && !dirty) { leaveGuard = null; closing = false; navigate('/'); return; }
+		if (await persist({})) { dirty = false; leaveGuard = null; window.onbeforeunload = null; navigate(noteUrl(p)); } else closing = false;
 	};
-	$('#edSave').addEventListener('click', () => save());
+	const save = () => done();
+	$('#edSave').addEventListener('click', () => done());
+	window.addEventListener('online', () => { if (dirty && document.body.contains(ta)) persist({ auto: true }); });
+	// Title and folder: for a new note they make the file name; for an existing one a new title renames the file.
+	function setTitlePath(t) { const f = $('#edFolder') ? $('#edFolder').value.trim().replace(/^\/+|\/+$/g, '') : dirOf(p || path); $('#edTitle').value = t; $('#edPath').value = (f ? f + '/' : '') + (safeName(t) || 'Untitled') + '.md'; }
+	function becameNote(np) {
+		p = np; current.path = np; store.del(draftKey); draftKey = 'draft:' + np;
+		history.replaceState({}, '', '/edit/' + enc(np));
+		document.title = 'Edit ' + titleOf(np) + ' · dnaie_md';
+		$('#edLoc').innerHTML = `<span class="muted">${icon('folder')}</span><span class="ed-folder" id="edFolderName">${esc(dirOf(np) || 'Top level')}</span><button class="btn small" id="edMove" title="Move to another folder or rename">Move</button>`;
+		$('#edPath').value = np;
+		$('#edMove').addEventListener('click', openMove);
+		$('#edCancel').href = noteUrl(np);
+		if (!$('#edDel')) { const d = document.createElement('button'); d.className = 'btn small danger'; d.id = 'edDel'; d.title = 'Move to the Trash'; d.innerHTML = `${icon('trash')}<span class="only-wide"> Delete</span>`; $('#edCancel').before(d); d.addEventListener('click', delNote); }
+		renderSide();
+	}
+	const titleIn = $('#edTitle');
+	titleIn.addEventListener('input', () => { titleTyped = true; touched = true; if (!p) setTitlePath(titleIn.value); });
+	// Typing, pasting or dropping in the editor (either kind) marks a new note as worth saving; a template alone doesn't.
+	for (const ev of ['keydown', 'paste', 'drop', 'pointerdown']) $('.editor', main).addEventListener(ev, (e) => { if (e.target !== titleIn && !e.target.closest?.('.ed-head, .ed-bar .btn, #edProps')) touched = true; }, true);
+	if (restore !== null) { dirty = true; setState('warn', 'An old version is open. Press Done to restore it.'); }
+	titleIn.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); ta.focus(); } if (e.key === 'Escape' && p) { titleIn.value = titleOf(p); ta.focus(); } });
+	titleIn.addEventListener('change', async () => {
+		if (!p) return;
+		const t = safeName(titleIn.value);
+		if (!t) { titleIn.value = titleOf(p); return; }
+		if (t === titleOf(p)) return;
+		const to = (dirOf(p) ? dirOf(p) + '/' : '') + t + '.md';
+		if (dirty) { clearTimeout(autoT); if (!(await persist({}))) { titleIn.value = titleOf(p); return; } }
+		try {
+			const r = await api('/api/v1/note/rename', { method: 'POST', body: { from: p, to } });
+			store.del(draftKey); p = r.path; current.path = p; draftKey = 'draft:' + p; $('#edPath').value = p; titleIn.value = titleOf(p);
+			history.replaceState({}, '', '/edit/' + enc(p)); $('#edCancel').href = noteUrl(p); document.title = 'Edit ' + titleOf(p) + ' · dnaie_md';
+			const nu = (r.notUpdated || []).length + (r.hiddenNotUpdated || 0);
+			toast(`Renamed.${r.updated?.length ? ` Links updated in ${r.updated.length} note${r.updated.length === 1 ? '' : 's'}.` : ''}${nu ? ` ${nu} note${nu === 1 ? '' : 's'} could not be updated.` : ''}`, nu ? 6000 : 2600);
+			renderSide();
+		} catch (err) { titleIn.value = titleOf(p); toast(err.message); }
+	});
+	if ($('#edFolder')) {
+		$('#edFolder').addEventListener('input', () => setTitlePath(titleIn.value));
+		api('/api/v1/folders').then((r) => { $('#edFolders').innerHTML = r.folders.map((f) => `<option value="${esc(f)}"></option>`).join(''); }).catch(() => {});
+	}
+	if (!p) (titleIn.value ? ta : titleIn).focus();
 	// Audio recorder: records from the microphone (MediaRecorder), uploads like an attachment, embeds it at the cursor
 	// (named like Obsidian's: "Recording 20261209031500.webm").
 	let rec = null;
@@ -1081,24 +1482,29 @@ async function viewEdit(p) {
 		}).catch(() => { /* plain editor */ });
 	}
 	main.addEventListener('keydown', (e) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); save(); } });
-	$('#edDel')?.addEventListener('click', async () => {
-		if (!(await confirmDialog('Delete this note?', 'It stays in the history, so it can be brought back.', [{ label: 'Cancel', value: false }, { label: 'Delete', value: true, primary: true }]))) return;
+	async function delNote() {
+		if (!(await confirmDialog('Delete this note?', 'It goes to the Trash, where you can restore it for 30 days.', [{ label: 'Cancel', value: false }, { label: 'Delete', value: true, primary: true }]))) return;
 		await api('/api/v1/note/delete', { method: 'POST', body: { path: p } });
-		dirty = false; leaveGuard = null; store.del(draftKey); toast('Deleted'); navigate('/');
-	});
-	$('#edMove')?.addEventListener('click', async () => {
+		dirty = false; leaveGuard = null; store.del(draftKey); renderSide();
+		toastAction('Moved to the Trash', 'Undo', async () => { try { const r = await api('/api/v1/trash/restore', { method: 'POST', body: { path: p } }); renderSide(); navigate(noteUrl(r.path)); } catch (e) { toast(e.message); } });
+		navigate(p.includes('/') ? folderUrl(p.split('/').slice(0, -1).join('/')) : '/');
+	}
+	$('#edDel')?.addEventListener('click', delNote);
+	$('#edMove')?.addEventListener('click', openMove);
+	async function openMove() {
 		const m = openModal(`<h2>Move or rename</h2><p>New path (folder/name.md):</p><input id="mvTo" class="mv-input" value="${esc(p)}" spellcheck="false" autocapitalize="off" aria-label="New path"><div class="actions mt"><button class="btn" id="mvC">Cancel</button><button class="btn primary" id="mvOk">Move</button></div>`, { cls: 'dialog', label: 'Move or rename' });
 		const inp = $('#mvTo', m.box); inp.focus();
 		$('#mvC', m.box).addEventListener('click', () => m.close());
 		$('#mvOk', m.box).addEventListener('click', async () => {
 			try {
+				if (dirty) { clearTimeout(autoT); if (!(await persist({}))) return; }
 				const r = await api('/api/v1/note/rename', { method: 'POST', body: { from: p, to: inp.value.trim() } }); m.close(); dirty = false; leaveGuard = null;
 				const nu = (r.notUpdated || []).length + (r.hiddenNotUpdated || 0);
 				toast(`Moved.${r.updated?.length ? ` Links updated in ${r.updated.length} note${r.updated.length === 1 ? '' : 's'}.` : ''}${nu ? ` Not updated: ${(r.notUpdated || []).map((x) => x.title).join(', ') || nu + ' note(s)'} (cannot be edited here).` : ''}`, nu ? 7000 : 3000);
 				navigate('/edit/' + enc(r.path), { replace: true }); renderSide();
 			} catch (e) { toast(e.message); }
 		});
-	});
+	}
 	// Templates: pick one, it is filled in ({{title}}, {{date}}, …) and merged in at the cursor.
 	const titleNow = () => ($('#edPath').value.split('/').pop() || '').replace(/\.md$/i, '');
 	const applyTemplate = async (tp) => {
@@ -1150,7 +1556,7 @@ async function viewEdit(p) {
 		}, 120);
 	}
 	ta.addEventListener('blur', () => setTimeout(acHide, 150));
-	if (!p) { const inp = $('#edPath'); inp.focus(); inp.setSelectionRange(inp.value.lastIndexOf('/') + 1, inp.value.length - 3); } else ta.focus();
+	if (p) ta.focus();
 }
 
 // ---- History ----
@@ -1175,6 +1581,56 @@ async function viewHistory(p) {
 	if (items[0]) show(items[0].rev);
 }
 
+// ---- Import from ChatGPT (Settings): upload in small pieces, then the server converts and checks it ----
+let ciUp = null; // the running upload: { stop }
+async function chatImport(known) {
+	const box = $('#chatImport'); if (!box) return;
+	let s; try { s = known || await api('/api/v1/chat-import'); } catch (e) { box.innerHTML = `<p class="err">${esc(e.message)}</p>`; return; }
+	const j = s.job, up = j?.stage === 'upload', run = j?.stage === 'running', r = j?.result;
+	const pct = up ? Math.floor((j.received / j.size) * 100) : j?.progress || 0;
+	const bar = (label) => `<div class="meter" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}" aria-label="${label}"><i></i></div>`;
+	const pick = (label) => `<div class="row"><input type="file" id="ciFile" accept=".zip,application/zip" class="ci-file" aria-label="ChatGPT export (zip)"></div>
+		<div class="row"><label class="radio"><input type="checkbox" id="ciNotice" checked> Put a note on every chat telling AI agents to ask you before reading it</label></div>
+		<div class="row"><button class="btn primary" id="ciGo">${label}</button></div>`;
+	const n = (x, one, many) => `${Number(x).toLocaleString('en-GB')} ${x === 1 ? one : many}`;
+	let html = `<p class="help">Bring in every chat as a note, with pictures and edited or regenerated versions. In ChatGPT, go to Settings, then Data controls, then Export data, and choose the zip it sends you.</p>
+		<p class="help">The chats go in a <strong>ChatGPT</strong> folder that only you can see${me.hosted ? '. They are converted on this server, not sent to any AI, and the zip is deleted afterwards' : ''}. Nothing is masked, so passwords you typed into a chat will be in its note. ${s.max ? `They don't use your storage: imports have their own ${fmtSize(s.max)}${s.used ? ` (${fmtSize(s.used)} used)` : ''}.` : ''}</p>`;
+	if (up && ciUp) html += `${bar('Upload')}<p class="help" role="status">Uploading: ${fmtSize(j.received)} of ${fmtSize(j.size)}. Keep this page open.</p><div class="row"><button class="btn" id="ciCancel">Cancel</button></div>`;
+	else if (up) html += `<p class="help">The upload of <strong>${esc(j.name)}</strong> stopped at ${pct}%. Choose the same file to continue.</p>${pick('Continue')}<div class="row"><button class="btn" id="ciCancel">Start over</button></div>`;
+	else if (run) html += `${bar('Import')}<p class="help" role="status">${j.queued ? 'Waiting for another import on this server to finish…' : 'Converting and checking every message…'} You can leave this page.</p>`;
+	else {
+		if (j?.stage === 'error') html += `<p class="err" role="alert">${esc(j.error)}</p>${j.retry ? '<div class="row"><button class="btn primary" id="ciRetry">Try again</button></div>' : ''}`;
+		if (r) html += `<div class="ci-done" role="status"><p><strong>Done.</strong> ${n(r.chats, 'chat', 'chats')} and ${n(r.messages, 'message', 'messages')}, every one checked against the export.</p>
+			<p class="help">${[r.added && n(r.added, 'new chat', 'new chats'), r.updated && `${r.updated} updated`, r.same && `${r.same} already here`, r.kept && `${r.kept} left as they are because they were changed here`].filter(Boolean).join(', ')}.${r.missing ? ` ChatGPT left ${n(r.missing, 'file', 'files')} out of the export; they are listed in Chats.` : ''}</p>
+			<div class="row"><a class="btn primary" href="/n/${enc(r.folder + '/Chats.md')}">Open your chats</a> <a class="btn" href="/n/${enc(r.folder + '/Sort with AI.md')}">${icon('sparkle')} Sort them with AI</a></div></div><h3 class="sub-h">Import a newer export</h3>`;
+		html += pick('Import');
+	}
+	box.innerHTML = html; const i = $('.meter i', box); if (i) i.style.width = pct + '%';
+	const fail = (e) => { toast(e.message); };
+	const again = () => setTimeout(() => { if (document.contains(box)) chatImport(); }, 1000);
+	if (run) again();
+	$('#ciCancel', box)?.addEventListener('click', async () => { if (ciUp) ciUp.stop = true; ciUp = null; try { await api('/api/v1/chat-import/cancel', { method: 'POST', body: {} }); } catch (e) { fail(e); } chatImport(); });
+	$('#ciRetry', box)?.addEventListener('click', async () => { try { chatImport(await api('/api/v1/chat-import/finish', { method: 'POST', body: { id: j.id } })); } catch (e) { fail(e); } });
+	$('#ciGo', box)?.addEventListener('click', async (ev) => {
+		const f = $('#ciFile', box).files[0]; if (!f) return toast('Choose the zip file first');
+		if (up && (f.name !== j.name || f.size !== j.size)) return toast('That is a different file. Choose ' + j.name + ', or start over');
+		ev.currentTarget.disabled = true; const me_ = ciUp = { stop: false };
+		try {
+			let st = await api('/api/v1/chat-import/start', { method: 'POST', body: { name: f.name, size: f.size, tz: Intl.DateTimeFormat().resolvedOptions().timeZone, notice: $('#ciNotice', box).checked } });
+			let at = st.job.received, tries = 0; if (document.contains(box)) chatImport(st);
+			while (at < f.size && !me_.stop) {
+				try {
+					const x = await fetch(`/api/v1/chat-import/chunk?id=${st.job.id}&at=${at}`, { method: 'PUT', body: f.slice(at, at + st.chunk), headers: { 'Content-Type': 'application/octet-stream', 'X-CSRF-Token': me.csrf }, credentials: 'same-origin' });
+					const k = await x.json().catch(() => ({})); if (!x.ok) throw Object.assign(new Error(k.error || 'HTTP ' + x.status), { fatal: [401, 403, 404, 413, 507].includes(x.status) });
+					at = k.received; tries = 0; st = { ...st, job: { ...st.job, received: at } }; if (!me_.stop && $('#chatImport')) chatImport(st);
+				} catch (e) { if (e.fatal || ++tries > 6) throw e; await new Promise((ok) => setTimeout(ok, 1000 * tries)); }
+			}
+			if (me_.stop) return; ciUp = null;
+			st = await api('/api/v1/chat-import/finish', { method: 'POST', body: { id: st.job.id } }); if ($('#chatImport')) chatImport(st);
+		} catch (e) { if (ciUp === me_) ciUp = null; fail(e); if ($('#chatImport')) chatImport(); }
+	});
+}
+
 // ---- Settings ----
 async function viewSettings() {
 	document.title = 'Settings · dnaie_md';
@@ -1183,11 +1639,12 @@ async function viewSettings() {
 		me.people ? api('/api/v1/people').catch(() => null) : null, me.owner && !me.hosted ? api('/api/v1/install').catch(() => null) : null,
 		me.hosted ? api('/api/hosted/me').catch(() => null) : null, me.editor ? api('/api/v1/usage').catch(() => null) : null,
 	]);
+	const aiPrefs = me.uid ? await api('/api/v1/ai-preferences').catch(() => null) : null;
 	const hub = (me.issuer || '').replace(/^https:\/\//, '');
 	const quota = host?.quota || usage?.quota || 0, used = usage?.used ?? host?.used ?? 0;
 	const pct = quota ? Math.min(100, Math.round((used / quota) * 100)) : 0;
 	const account = me.hosted
-		? `<p class="help">Signed in with your ${esc(host?.providerName || 'dnaie.com')} account as <strong>${esc(me.name || host?.name || '')}</strong>. ${host && !host.owner ? `You are a member of <strong>${esc(host.workspaceName)}</strong>, a workspace someone shared with you.` : host?.shared ? `You share <strong>${esc(host.workspaceName)}</strong> with the people under Members.` : 'This workspace is yours alone.'}</p><div class="row"><button class="btn" id="signOut">Sign out</button></div>`
+		? `<p class="help">Signed in with your ${esc(host?.providerName || 'dnaie.com')} account as <strong>${esc(me.name || host?.name || '')}</strong>${host?.accountUrl ? ` (<a href="${esc(host.accountUrl)}" rel="noopener">change your username</a>; it is the same everywhere)` : ''}. ${host && !host.owner ? `You are a member of <strong>${esc(host.workspaceName)}</strong>, a workspace someone shared with you.` : host?.shared ? `You share <strong>${esc(host.workspaceName)}</strong> with the people under Members.` : 'This workspace is yours alone.'}</p><div class="row"><button class="btn" id="signOut">Sign out</button></div>`
 		: me.mode === 'local'
 			? `<p class="help">Signed in as <strong>${esc(me.name || me.uid)}</strong>${me.owner ? ', the owner of this install' : ''}.</p><div class="row"><button class="btn" id="signOut">Sign out</button></div>
 				<h3 class="sub-h">Change password</h3><div class="row"><input type="password" id="pwCur" placeholder="Current password" autocomplete="current-password" aria-label="Current password"><input type="password" id="pwNew" placeholder="New password (10+ characters)" autocomplete="new-password" aria-label="New password"><button class="btn" id="pwSave">Change</button></div>`
@@ -1201,7 +1658,7 @@ async function viewSettings() {
 		${me.editor ? '<details class="imgs" id="imgList"><summary>Images</summary><p class="muted">Loading…</p></details>' : ''}
 		<div class="row"><a class="btn" href="/api/v1/export" download>${icon('download')} Download everything (zip)</a>${me.history && me.owner ? ' <button class="btn" id="histClear">Clear history</button>' : ''}${me.hosted && host && !host.pinned && host.owner ? ' <button class="btn danger" id="wsDelete">Delete workspace</button>' : ''}</div>
 		<p class="help">The zip holds your notes and images as plain files${me.hosted ? ', ready for any markdown app or a self-hosted dnaie_md' : ''}.${me.history && me.owner ? ' Clearing the history keeps every note as it is now and forgets older versions, which frees their space.' : ''}${me.hosted ? ` <a href="${esc(host?.terms || '/terms')}">Terms</a>${host?.privacy ? ` · <a href="${esc(host.privacy)}">Privacy</a>` : ''}.` : ''}</p></section>` : '';
-	const agents = me.hosted && host ? `<section><h2>Connect an AI agent</h2><p class="help">Claude Code (or any app that speaks MCP over HTTP) connects with one line; your browser opens, you sign in and choose what it may do.</p>
+	const agents = me.hosted && host ? `<section id="ai"><h2>${icon('sparkle')} Connect your AI</h2><p class="help">Claude Code (or any app that speaks MCP over HTTP) connects with one line; your browser opens, you sign in and choose what it may do.</p>
 		<div class="secret-box" id="mcpCmd">claude mcp add --transport http dnaie-notes ${esc(host.mcpUrl)}</div><div class="row"><button class="btn small" id="mcpCopy">${icon('copy')} Copy</button></div>
 		<h3 class="sub-h">Connected apps</h3>
 		${host.apps.length ? `<div class="table-wrap"><table><thead><tr><th>App</th><th>May</th><th>Last used</th><th></th></tr></thead><tbody>${host.apps.map((a) => `<tr><td>${esc(a.name)}<br><small class="muted">returns to ${esc(a.returnsTo || 'an app')} · allowed ${fmtDate(a.created)}</small></td><td>${a.scope.write ? 'Read and write' : 'Read only'}${a.scope.personal ? ' + Personal' : ''}${a.wsName && host.workspaces?.length > 1 ? `<br><small class="muted">in ${esc(a.wsName)}</small>` : ''}</td><td>${a.lastUsed ? fmtDate(a.lastUsed) : 'Not yet'}</td><td><button class="btn small danger" data-unapp="${esc(a.id)}">Remove</button></td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">None yet.</p>'}</section>` : '';
@@ -1210,8 +1667,18 @@ async function viewSettings() {
 	main.innerHTML = `<div class="settings"><h1 class="page-title">Settings</h1>
 	<section><h2>Account</h2>${account}</section>
 	${host && host.workspaces?.length > 1 ? `<section><h2>Workspaces</h2><ul class="plain-list">${host.workspaces.map((w) => `<li>${esc(w.name)} <small class="muted">${w.role === 'owner' ? 'yours' : 'shared with you'}</small> ${w.id === host.workspace ? '<strong>· open now</strong>' : `<button class="btn small" data-ws="${esc(w.id)}">Open</button>`}</li>`).join('')}</ul></section>` : ''}
-	${host && host.owner && !host.pinned ? `<section><h2>Members</h2><p class="help">People who can open this workspace with their own dnaie.com or Retesseo Loop account, and what they can do in each top-level folder. You can always see and change everything.</p><div id="membersBox"><p class="muted">Loading…</p></div></section>` : ''}
-	${storage}${agents}
+	${host && host.canInvite ? `<section id="team"><h2>${icon('users')} Team</h2>${SHARING_HELP}
+		<div class="row ws-name"><label for="wsName" class="sub-h">Workspace name</label><input id="wsName" value="${esc(host.workspaceName)}" maxlength="60" placeholder="e.g. Acme team notes"><button class="btn small" id="wsNameSave">Save</button></div>
+		<h3 class="sub-h">Invite people</h3><p class="help">Make a link and send it however you like (email, chat). Whoever opens it signs in with a dnaie.com or Retesseo account and joins with the role you pick.</p>
+		<div class="row"><button class="btn primary" id="invNew">${icon('plus')} Invite people</button></div><div id="invList"></div>
+		<h3 class="sub-h">People in this workspace</h3><div id="membersBox"><p class="muted">Loading…</p></div>
+		<h3 class="sub-h">Team folders and private folders</h3><div id="folderPrivacy"><p class="muted">Loading…</p></div></section>`
+		: host && !host.owner ? `<section id="team"><h2>${icon('users')} Team</h2><p class="help">You are a member of <strong>${esc(host.workspaceName)}</strong>${host.ownerName ? `, shared with you by <strong>${esc(host.ownerName)}</strong>` : ''}. ${me.readOnlyRules?.length ? `Some folders are read-only for you: ${me.readOnlyRules.map((f) => esc(f) + '/').join(', ')}.` : ''} Folders they keep private don't show up for you at all. AI apps you connect here get exactly your access.</p>${host.workspaces?.length > 1 ? '<p class="help">Your own notes live in your own workspace: switch with the menu at the top of the file list.</p>' : ''}</section>`
+		: me.owner && !me.restricted && me.people && !me.hosted ? `<section id="team"><h2>${icon('users')} Private folders</h2><p class="help">Folders marked <strong>Only me</strong> are invisible to everyone else who signs in here, and to their AI agents.</p><div id="folderPrivacy"><p class="muted">Loading…</p></div></section>` : ''}
+	${storage}${me.owner && !me.restricted ? `<section id="chatgpt"><h2>${icon('download')} Import from ChatGPT</h2><div id="chatImport"><p class="muted">Loading…</p></div></section>` : ''}${agents}
+	${aiPrefs ? `<section id="ai-preferences"><h2>AI preferences</h2><p class="help">How you like AI agents (Claude and others) to work and respond: your tone, habits, things to always or never do. A guide for them, not strict rules. Agents connected to dnaie_md see it when they connect, and can read it with the <code>preferences</code> tool; one with write access can add to it when you ask. Only you and your agents see it.</p>
+		<textarea id="aiPrefs" class="ai-prefs" rows="10" maxlength="${aiPrefs.max || 8000}" spellcheck="true" aria-label="Your AI preferences" placeholder="For example:&#10;- Keep replies short; use plain English.&#10;- Tell me before spending money.&#10;- When you start a subagent, say which model and why.">${esc(aiPrefs.text)}</textarea>
+		<div class="row"><button class="btn primary" id="aiPrefsSave">Save AI preferences</button><small class="muted" id="aiPrefsInfo">${aiPrefs.updated ? `Last changed ${fmtDate(aiPrefs.updated)}${aiPrefs.by ? ' by ' + esc(aiPrefs.by) : ''}` : 'Not set yet'} · <span id="aiPrefsCount">${aiPrefs.text.length}</span> / ${aiPrefs.max || 8000}</small></div></section>` : ''}
 	${people ? `<section><h2>People</h2><p class="help">Who else can sign in here${me.mode === 'local' ? ' (with a user name and password they choose from your invite link)' : ''}. Editors can read and edit everything except other people's Personal folders; readers see notes marked <code>team</code> or <code>public</code>.</p>
 		<div class="table-wrap"><table><thead><tr><th>Person</th><th>Access</th><th>Last signed in</th><th></th></tr></thead><tbody>
 		<tr><td>${esc(me.name || 'You')}</td><td>Owner</td><td>Now</td><td></td></tr>
@@ -1253,6 +1720,11 @@ async function viewSettings() {
 	</div>`;
 	$$('[data-ws]').forEach((b) => b.addEventListener('click', () => switchTo(b.dataset.ws)));
 	if ($('#membersBox')) membersSection(host);
+	if ($('#chatImport')) chatImport();
+	if ($('#folderPrivacy')) folderPrivacy();
+	if ($('#invNew')) invitesUi();
+	$('#wsNameSave')?.addEventListener('click', async () => { try { const r = await api('/api/hosted/rename', { method: 'POST', body: { name: $('#wsName').value } }); toast('Saved: ' + r.name); } catch (e) { toast(e.message); } });
+	if (location.hash) document.getElementById(location.hash.slice(1))?.scrollIntoView();
 	$$('[data-role]').forEach((s) => s.addEventListener('change', async () => { try { await api('/api/v1/people/role', { method: 'POST', body: { uid: s.dataset.role, role: s.value } }); toast('Saved'); } catch (e) { toast(e.message); } }));
 	$$('[data-remove]').forEach((b) => b.addEventListener('click', async () => {
 		if (!(await confirmDialog('Remove this person?', 'They are signed out here straight away and cannot sign in again unless you invite them.', [{ label: 'Cancel', value: false }, { label: 'Remove', value: true, primary: true }]))) return;
@@ -1316,6 +1788,10 @@ async function viewSettings() {
 	$$('input[name=edmode]').forEach((r) => r.addEventListener('change', async () => { try { await api('/api/v1/prefs', { method: 'PUT', body: { editor: r.value } }); me.editorMode = r.value; toast('Saved'); } catch (e) { toast(e.message); } }));
 	$('#obsTypes')?.addEventListener('change', async (e) => { try { await api('/api/v1/prefs', { method: 'PUT', body: { obsidianTypes: e.target.checked } }); toast('Saved'); } catch (err) { toast(err.message); } });
 	$$('input[name=lbr]').forEach((r) => r.addEventListener('change', async () => { try { await api('/api/v1/prefs', { method: 'PUT', body: { lineBreaks: r.value } }); toast('Saved'); } catch (e) { toast(e.message); } }));
+	$('#aiPrefs')?.addEventListener('input', (e) => { $('#aiPrefsCount').textContent = e.target.value.length; });
+	$('#aiPrefsSave')?.addEventListener('click', async () => {
+		try { const r = await api('/api/v1/ai-preferences', { method: 'PUT', body: { text: $('#aiPrefs').value, mode: 'replace' } }); $('#aiPrefsInfo').innerHTML = `Last changed ${fmtDate(r.updated)} by you · <span id="aiPrefsCount">${r.text.length}</span> / 8000`; toast('AI preferences saved'); } catch (e) { toast(e.message); }
+	});
 	$('#savePrefs')?.addEventListener('click', async () => {
 		const sections = {}; $$('select[data-sec]').forEach((s) => { sections[s.dataset.sec] = s.value; });
 		try { await api('/api/v1/prefs', { method: 'PUT', body: { sections, sectionDefault: $('#secDefault').value, personalLinks: $('input[name=plinks]:checked').value } }); toast('Personal settings saved'); renderSide(); } catch (e) { toast(e.message); }
@@ -1386,8 +1862,14 @@ const COMMANDS = [
 	{ id: 'attach', name: 'Attach a file', when: () => !!editorApi, run: () => editorApi.attach() },
 	{ id: 'record', name: 'Record audio', when: () => !!editorApi, run: () => editorApi.record() },
 	{ id: 'graph', name: 'Open the link graph', run: () => navigate('/graph') },
+	{ id: 'local-graph-page', name: 'Open local graph (depth 2)', when: onNote, run: () => navigate(`/graph?path=${encodeURIComponent(current.path)}&depth=2`) },
+	{ id: 'tasks', name: 'Tasks across all notes', run: () => navigate('/tasks') },
+	{ id: 'calendar', name: 'Calendar (daily notes)', run: () => navigate('/calendar') },
+	{ id: 'bookmark', name: 'Bookmark this note', when: onNote, run: () => bmToggle({ type: 'note', path: current.path }).then(() => render()) },
+	{ id: 'bookmarks', name: 'Show bookmarks', run: () => { sideTab = 'bookmarks'; store.set('tab', sideTab); renderSide(); if (narrow()) drawer(true); } },
 	{ id: 'tags', name: 'Browse tags', run: () => navigate('/tags') },
 	{ id: 'recent', name: 'Recently changed notes', run: () => navigate('/recent') },
+	{ id: 'trash', name: 'Trash (recently deleted)', run: () => navigate('/trash') },
 	{ id: 'theme', name: 'Switch light or dark', run: () => $('#themeBtn').click() },
 	{ id: 'settings', name: 'Settings', run: () => navigate('/settings') },
 	{ id: 'hotkeys', name: 'Keyboard shortcuts', keys: '?', run: () => showHotkeys() },
@@ -1422,21 +1904,23 @@ function openPalette(initial = '', list = null) {
 	q.focus();
 }
 function showHotkeys() {
-	const rows = [[['Ctrl K', 'Ctrl O', '/'], 'Find or open a note'], [['Ctrl P'], 'Commands'], [['?'], 'This list'], [['E'], 'Edit the note you are reading'],
+	const rows = [[['Ctrl K', 'Ctrl O', '/'], 'Find or open a note'], [['Ctrl P'], 'Commands'], [['?'], 'This list'], [['N'], 'New note'], [['E'], 'Edit the note you are reading'],
 		[['Shift Enter'], 'In Find: create the note you typed'], [['Ctrl Enter'], 'In Find: search everywhere'], [['>'], 'In Find: switch to commands'],
-		[['Ctrl S'], 'Editor: save'], [['Ctrl B', 'Ctrl I'], 'Editor: bold, italic'], [['/'], 'Editor, at the start of a line: insert menu'], [['[['], 'Editor: link to a note'], [['Esc'], 'Close a dialog or menu']];
+		[['Ctrl S'], 'Editor: save and show the note (notes also save themselves as you type)'], [['Ctrl B', 'Ctrl I'], 'Editor: bold, italic'], [['/'], 'Editor, at the start of a line: insert menu'], [['[['], 'Editor: link to a note'], [['Esc'], 'Close a dialog or menu']];
 	const m = openModal(`<h2>Keyboard shortcuts</h2><table class="keys"><tbody>${rows.map(([k, d]) => `<tr><td>${k.map((x) => `<kbd>${esc(x)}</kbd>`).join(' ')}</td><td>${esc(d)}</td></tr>`).join('')}</tbody></table><div class="actions mt"><button class="btn primary" id="hkC">Close</button></div>`, { cls: 'dialog hotkeys', label: 'Keyboard shortcuts' });
 	$('#hkC', m.box).addEventListener('click', () => m.close()); $('#hkC', m.box).focus();
 }
 $('#cmdBtn')?.addEventListener('click', () => openPalette());
 $('#switchBtn').addEventListener('click', openSwitcher);
 document.addEventListener('keydown', (e) => {
-	const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName) || document.activeElement?.isContentEditable;
+	const ae = document.activeElement?.shadowRoot?.activeElement || document.activeElement;
+	const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(ae?.tagName) || ae?.isContentEditable || !!e.composedPath?.().some((x) => x.isContentEditable);
 	if ((e.ctrlKey || e.metaKey) && !e.shiftKey && (e.key.toLowerCase() === 'k' || e.key.toLowerCase() === 'o')) { e.preventDefault(); if (!$('.modal-back')) openSwitcher(); return; }
 	if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'p') { e.preventDefault(); if (!$('.modal-back')) openPalette(); return; }
 	if (typing || e.ctrlKey || e.metaKey || e.altKey || $('.modal-back')) return;
 	if (e.key === '/') { e.preventDefault(); openSwitcher(); }
 	if (e.key === '?') { e.preventDefault(); showHotkeys(); }
+	if (e.key === 'n' && me?.editor) { e.preventDefault(); navigate('/new' + (location.pathname.startsWith('/f/') ? '?dir=' + encodeURIComponent(decodePath(location.pathname.slice(3))) : '')); }
 	if (e.key === 'e' && location.pathname.startsWith('/n/')) { const a = $('a[href^="/edit/"]', main); if (a) { e.preventDefault(); navigate(a.getAttribute('href')); } }
 });
 
@@ -1465,7 +1949,14 @@ function showUpdate() {
 	$('#updNow', m.box).focus();
 }
 setInterval(checkVersion, 120000);
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') checkVersion(); });
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { checkVersion(); refreshRecentList(); } });
+// The home page's "Recently changed" list follows saves made elsewhere (other tabs, people, agents, syncs).
+async function refreshRecentList() {
+	const ul = document.getElementById('homeRecent');
+	if (!ul || document.visibilityState !== 'visible') return;
+	try { const { items } = await api('/api/v1/recent?limit=12'); const html = items.map((e) => resultRow(e)).join('') || '<li class="empty">Nothing yet.</li>'; if (document.getElementById('homeRecent') === ul && ul.dataset.h !== html) { ul.innerHTML = html; ul.dataset.h = html; } } catch { /* next time */ }
+}
+setInterval(refreshRecentList, 60000);
 window.addEventListener('focus', checkVersion);
 
 // ---- Workspaces (hosted): a person can own one and be a member of shared ones ----
@@ -1479,26 +1970,85 @@ function workspaceSwitch(h) {
 	$('#sidebar')?.prepend(box);
 	$('#wsSel').addEventListener('change', (e) => switchTo(e.target.value));
 }
-const RULE_LABEL = { write: 'Read and write', read: 'Read only', hidden: 'Hidden' };
+const RULE_LABEL = { write: 'Can edit', read: 'Can read', hidden: 'Hidden' };
+const SHARING_HELP = `<div class="share-help"><div><b>${icon('users')} Team folders</b><span>Everyone you invite sees these, with their role: <em>Can edit</em> (read, add and change notes) or <em>Can read</em> (read and search only).</span></div>
+	<div><b>${icon('lock')} Only me</b><span>Folders you mark private are invisible to everyone else: not in their file list, search, links, history or exports.</span></div>
+	<div><b>${icon('sparkle')} Your AI</b><span>An AI app or agent connected by someone gets exactly that person's access, never more.</span></div></div>`;
+// ---- Invite links (hosted, owner) ----
+async function invitesUi() {
+	const list = $('#invList');
+	const draw = async () => {
+		let r; try { r = await api('/api/hosted/invites'); } catch (e) { list.innerHTML = `<p class="err">${esc(e.message)}</p>`; return; }
+		list.innerHTML = r.invites.length ? `<ul class="plain-list inv-list">${r.invites.map((i) => `<li><span><strong>${i.role === 'edit' ? 'Can edit' : 'Can read'}</strong> link · used ${i.uses} of ${i.maxUses} · expires ${fmtDate(i.expires)}</span> <button class="btn small" data-invrev="${esc(i.id)}">Withdraw</button></li>`).join('')}</ul>` : '';
+		$$('[data-invrev]', list).forEach((b) => b.addEventListener('click', async () => { try { await api('/api/hosted/invites/revoke', { method: 'POST', body: { id: b.dataset.invrev } }); toast('Link withdrawn'); draw(); } catch (e) { toast(e.message); } }));
+	};
+	draw();
+	$('#invNew').addEventListener('click', () => {
+		const m = openModal(`<h2>Invite people</h2>
+			<fieldset class="radios"><legend>What can they do?</legend>
+			<label class="radio"><input type="radio" name="invRole" value="edit" checked> <span><strong>Can edit</strong><br><small class="muted">Read, add and change notes in the team folders.</small></span></label>
+			<label class="radio"><input type="radio" name="invRole" value="read"> <span><strong>Can read</strong><br><small class="muted">Read and search the team folders; no changes.</small></span></label></fieldset>
+			<p class="help">Folders you mark <strong>Only me</strong> stay invisible either way. You can change someone's role, or remove them, any time.</p>
+			<div class="row"><label>Link works for <select id="invDays"><option value="1">1 day</option><option value="7" selected>7 days</option><option value="30">30 days</option></select></label>
+			<label>for <select id="invUses"><option value="1">1 person</option><option value="10" selected>up to 10 people</option><option value="50">up to 50 people</option></select></label></div>
+			<div id="invOut"></div>
+			<div class="actions"><button class="btn" id="invC">Close</button><button class="btn primary" id="invMake">Make the link</button></div>`, { cls: 'dialog', label: 'Invite people' });
+		$('#invC', m.box).addEventListener('click', () => m.close());
+		$('#invMake', m.box).addEventListener('click', async () => {
+			try {
+				const r = await api('/api/hosted/invites', { method: 'POST', body: { role: $('input[name=invRole]:checked', m.box).value, days: Number($('#invDays', m.box).value), maxUses: Number($('#invUses', m.box).value) } });
+				$('#invOut', m.box).innerHTML = `<p class="help">Send this link to the people you want. It is shown only now.</p><div class="secret-box" id="invUrl">${esc(r.url)}</div><div class="row"><button class="btn small" id="invCopy">${icon('copy')} Copy link</button>${navigator.share ? ` <button class="btn small" id="invShare">Share…</button>` : ''}</div>`;
+				$('#invMake', m.box).remove();
+				$('#invCopy', m.box).addEventListener('click', async () => { try { await navigator.clipboard.writeText(r.url); toast('Copied'); } catch { toast('Select the link and copy it'); } });
+				$('#invShare', m.box)?.addEventListener('click', () => navigator.share({ title: 'Join my dnaie_md workspace', text: 'Notes for you, your AI and your team.', url: r.url }).catch(() => {}));
+				draw();
+			} catch (e) { toast(e.message); }
+		});
+	});
+}
+// ---- Team folders vs Only me (owner) ----
+async function folderPrivacy() {
+	const box = $('#folderPrivacy');
+	let r; try { r = await api('/api/v1/private-folders'); } catch (e) { box.innerHTML = `<p class="err">${esc(e.message)}</p>`; return; }
+	const priv = new Set(r.folders);
+	const all = [...new Set([...r.tops, ...r.folders.filter((f) => !f.includes('/'))])].sort((a, b) => a.localeCompare(b));
+	box.innerHTML = `<p class="help">Top-level folders. <strong>Team</strong>: people in this workspace see it (with their role). <strong>Only me</strong>: just you. New notes in a private folder stay private.</p>
+		${all.length ? `<div class="table-wrap"><table class="fp-table"><thead><tr><th>Folder</th><th>Who can see it</th></tr></thead><tbody>${all.map((f) => `<tr><td>${icon('folder')} ${esc(f)}/</td><td><div class="seg" role="radiogroup" aria-label="Who can see ${esc(f)}"><label><input type="radio" name="fp-${esc(f)}" data-fp="${esc(f)}" value="team" ${priv.has(f) ? '' : 'checked'}> Team</label><label><input type="radio" name="fp-${esc(f)}" data-fp="${esc(f)}" value="me" ${priv.has(f) ? 'checked' : ''}> ${icon('lock')} Only me</label></div></td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">No folders yet.</p>'}
+		<div class="row"><input id="fpNew" placeholder="New private folder, e.g. Private" aria-label="New private folder name"><button class="btn small" id="fpAdd">Make a private folder</button></div>`;
+	const save = async (list) => { try { const x = await api('/api/v1/private-folders', { method: 'PUT', body: { folders: list } }); me.privateFolders = x.folders; toast('Saved'); renderSide(); folderPrivacy(); } catch (e) { toast(e.message); } };
+	$$('input[data-fp]', box).forEach((x) => x.addEventListener('change', () => { const set = new Set(priv); if (x.value === 'me') set.add(x.dataset.fp); else set.delete(x.dataset.fp); save([...set]); }));
+	$('#fpAdd', box).addEventListener('click', async () => {
+		const n = safeName($('#fpNew', box).value); if (!n) { $('#fpNew', box).focus(); return; }
+		try { await api('/api/v1/note', { method: 'PUT', body: { path: `${n}/Read me.md`, content: `# ${n}\n\nOnly you can see this folder. Notes you put here stay private.\n` } }); } catch (e) { if (e.status !== 409) { toast(e.message); return; } }
+		save([...priv, n]);
+	});
+}
 async function membersSection(host) {
 	const box = $('#membersBox'); if (!box) return;
 	let m; try { m = await api('/api/hosted/members'); } catch (e) { box.innerHTML = `<p class="err">${esc(e.message)}</p>`; return; }
 	// A folder without its own rule follows "everything else"; the select shows what applies.
 	const sel = (uid, folder, val, label) => `<select data-mrule="${esc(uid)}" data-folder="${esc(folder)}" aria-label="${esc(label)}">${Object.entries(RULE_LABEL).map(([k, l]) => `<option value="${k}" ${val === k ? 'selected' : ''}>${l}</option>`).join('')}</select>`;
-	box.innerHTML = `${m.members.length ? m.members.map((p) => `<div class="member" data-uid="${esc(p.uid)}"><h3 class="sub-h">${esc(p.name || p.username || p.uid)} <small class="muted">${esc(p.uid)} · ${p.seen ? 'last here ' + fmtDate(p.seen) : 'not here yet'}</small></h3>
+	const roleOf = (r) => (!Object.keys(r.rules || {}).length ? (r.def === 'write' ? 'edit' : r.def === 'read' ? 'read' : 'custom') : 'custom');
+	box.innerHTML = `${m.members.length ? m.members.map((p) => `<div class="member" data-uid="${esc(p.uid)}"><h3 class="sub-h">${esc(p.name || p.username || p.uid)} <small class="muted">${p.seen ? 'last here ' + fmtDate(p.seen) : 'not here yet'}</small></h3>
+		<div class="row"><label>Role <select data-mrole="${esc(p.uid)}" aria-label="Role of ${esc(p.name || p.uid)}"><option value="edit" ${roleOf(p.rules) === 'edit' ? 'selected' : ''}>Can edit</option><option value="read" ${roleOf(p.rules) === 'read' ? 'selected' : ''}>Can read</option><option value="custom" ${roleOf(p.rules) === 'custom' ? 'selected' : ''}>Folder by folder…</option></select></label> <button class="btn small danger" data-mremove="${esc(p.uid)}">Remove</button></div>
+		<details class="mfold" ${roleOf(p.rules) === 'custom' ? 'open' : ''}><summary>Folder by folder</summary>
 		<div class="table-wrap"><table><thead><tr><th>Folder</th><th>They can</th></tr></thead><tbody>
 		${m.folders.map((f) => `<tr><td>${esc(f)}/</td><td>${sel(p.uid, f, p.rules.rules[f] || p.rules.def, 'Access to ' + f + ' for ' + (p.name || p.uid))}</td></tr>`).join('')}
 		<tr><td><em>Everything else</em> (new folders, notes at the top)</td><td>${sel(p.uid, '', p.rules.def, 'Access to everything else for ' + (p.name || p.uid))}</td></tr>
 		</tbody></table></div>
-		<div class="row"><button class="btn small" data-msave="${esc(p.uid)}">Save</button> <button class="btn small danger" data-mremove="${esc(p.uid)}">Remove</button></div></div>`).join('') : '<p class="muted">Nobody else yet.</p>'}
-		<h3 class="sub-h">Add someone</h3><div class="row"><input type="text" id="mAcct" class="grow" placeholder="Their dnaie_md user name, email or account ID (like https://example.com#12)" aria-label="Account"><button class="btn primary" id="mAdd">Add</button></div>
-		<p class="help">They join with read-only access to everything; then choose per folder. Hidden folders do not exist for them: not in the file list, search, links, history, exports or their AI agents.</p>`;
+		<div class="row"><button class="btn small" data-msave="${esc(p.uid)}">Save</button></div></details><p class="help muted">${esc(p.uid)}</p></div>`).join('') : '<p class="muted">Nobody else yet. Invite people with a link above.</p>'}
+		<details class="add-direct"><summary>Add someone who already has an account</summary><div class="row"><input type="text" id="mAcct" class="grow" placeholder="Their dnaie_md user name, email or account ID (like https://example.com#12)" aria-label="Account"><button class="btn" id="mAdd">Add</button></div>
+		<p class="help">They join as <em>Can read</em>; change it above. Folder by folder: Hidden folders do not exist for them (file list, search, links, history, exports, their AI agents).</p></details>`;
 	$$('[data-msave]', box).forEach((b) => b.addEventListener('click', async () => {
 		const uid = b.dataset.msave, rules = { rules: {}, def: 'read' };
 		$$(`select[data-mrule="${CSS.escape(uid)}"]`, box).forEach((x) => { if (x.dataset.folder) rules.rules[x.dataset.folder] = x.value; else rules.def = x.value; });
 		const own = {}; for (const [k, v] of Object.entries(rules.rules)) if (v !== rules.def) own[k] = v;
 		rules.rules = own;
 		try { await api('/api/hosted/members/rules', { method: 'POST', body: { uid, rules } }); toast('Saved'); } catch (e) { toast(e.message); }
+	}));
+	$$('select[data-mrole]', box).forEach((x) => x.addEventListener('change', async () => {
+		if (x.value === 'custom') { x.closest('.member').querySelector('details.mfold').open = true; return; }
+		try { await api('/api/hosted/members/rules', { method: 'POST', body: { uid: x.dataset.mrole, rules: { rules: {}, def: x.value === 'edit' ? 'write' : 'read' } } }); toast('Saved'); membersSection(host); } catch (e) { toast(e.message); }
 	}));
 	$$('[data-mremove]', box).forEach((b) => b.addEventListener('click', async () => {
 		if (!(await confirmDialog('Remove this person?', 'They lose access to this workspace straight away, and so do their agents and apps here.', [{ label: 'Cancel', value: false }, { label: 'Remove', value: true, primary: true }]))) return;
@@ -1507,6 +2057,16 @@ async function membersSection(host) {
 	$('#mAdd', box).addEventListener('click', async () => {
 		try { await api('/api/hosted/members/add', { method: 'POST', body: { account: $('#mAcct', box).value.trim() } }); toast('Added'); membersSection(host); } catch (e) { toast(e.message); }
 	});
+}
+
+// A light, dismissable nudge while the hub username is still a random default (never blocks anything).
+function usernameHint(h) {
+	let off = false; try { off = !!localStorage.getItem('md_un_hint_off'); } catch { /* private mode */ }
+	if (!h || !h.usernameDefault || !h.username || off || $('.hint-banner')) return;
+	const b = document.createElement('div'); b.className = 'hint-banner'; b.setAttribute('role', 'status');
+	b.innerHTML = `<span>You're <strong>${esc(h.username)}</strong>. ${h.accountUrl ? `<a href="${esc(h.accountUrl)}" rel="noopener">Pick your own username →</a>` : 'Pick your own username in your account →'}</span><button type="button" class="btn small" aria-label="Dismiss">×</button>`;
+	b.querySelector('button').addEventListener('click', () => { b.remove(); try { localStorage.setItem('md_un_hint_off', '1'); } catch { /* fine */ } });
+	document.body.prepend(b);
 }
 
 // ---- Start ----
@@ -1520,7 +2080,7 @@ async function membersSection(host) {
 	}
 	renderSide();
 	render();
-	if (me.hosted) api('/api/hosted/me').then(workspaceSwitch).catch(() => {});
+	if (me.hosted) api('/api/hosted/me').then((h) => { workspaceSwitch(h); usernameHint(h); }).catch(() => {});
 	if (new URLSearchParams(location.search).get('welcome')) { history.replaceState(null, '', location.pathname); toast('All set. This install is yours.'); }
 	checkVersion();
 })();

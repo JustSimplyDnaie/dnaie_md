@@ -1,4 +1,4 @@
-dnaie_md - a markdown knowledge base for people and AI, run by you.
+dnaie_md - notes for you, your AI and your team. Markdown notes you run yourself.
 Code by JustSimplyDnaie (https://dnaie.com). Licence: Apache-2.0 (see LICENSE and NOTICE).
 Prefer not to run it yourself? The free hosted version is at https://md.dnaie.com
 

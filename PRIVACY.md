@@ -1,12 +1,15 @@
 # dnaie_md: privacy (self-hosted)
 
-*Last updated 8 December 2026.* This note covers dnaie_md that you download and run yourself. The hosted
+*Last updated 22 December 2026.* This note covers dnaie_md that you download and run yourself. The hosted
 service at md.dnaie.com is covered by the [dnaie.com privacy policy](https://dnaie.com/privacy-policy/#dnaie-md)
 and its [terms](https://md.dnaie.com/terms).
 
 **Your notes stay with you.** A self-hosted dnaie_md runs on your own computer or server. Your notes, search
 index, history, accounts and settings are stored there, in the folders you chose. Nobody else, including
 JustSimplyDnaie and Retesseo, receives or can read them.
+
+**ChatGPT imports** are converted on your own computer or server. Nothing is sent to OpenAI, to us or to any AI. The uploaded zip is
+deleted when the import finishes.
 
 **No outside sign-in.** By default there is no sign-in at all; with local accounts, user names and password
 hashes stay in your install. dnaie_md does not contact any sign-in service.

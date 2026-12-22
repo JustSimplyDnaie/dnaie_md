@@ -19,6 +19,7 @@ import { renderMarkdown, renderPlain, splitFrontMatter, renderBody, anchorFor, e
 import { redact, isMarkdown } from './lib/rules.mjs';
 import { send, json, redirect, readJson, readBody, readRaw, cleanPath, vaultFile, esc, clientIp, rateLimit, httpError, sha256, cookies, slugify, cookie, isLoopback, rand } from './lib/util.mjs';
 import * as quota from './lib/quota.mjs';
+import * as chatimport from './lib/chatimport.mjs';
 import * as pw from './lib/passwords.mjs';
 import { zipWriter } from './lib/zip.mjs';
 import { isTextDoc } from './lib/rules.mjs';
@@ -27,6 +28,7 @@ import * as upd from './lib/update.mjs';
 import { lockup, mark } from './lib/brand.mjs';
 import * as Q from './lib/query.mjs';
 import * as D from './lib/dates.mjs';
+import * as TK from './lib/tasks.mjs';
 
 ensureDirs();
 open();
@@ -63,6 +65,7 @@ let cache = new Map();
 function viewerKey(v) { return `${v.kind}|${v.uid}|${v.tokenId || ''}|${v.editor}|${v.team}|${v.ruleSets?.length ? JSON.stringify(v.ruleSets) : ''}`; }
 let accessGen = 0;
 export function bumpAccess() { accessGen++; cache = new Map(); }
+chatimport.onAccessChange(bumpAccess);
 /** All entries the viewer can at least see the name of: [{ e, L }]. Cached per index generation. */
 function visible(v) {
 	const key = `${idx.gen()}|${accessGen}|${viewerKey(v)}`;
@@ -320,9 +323,23 @@ function planLinkRewrites(from, to, v) {
 	const writes = [], updated = [], notUpdated = []; let hidden = 0;
 	const srcs = new Set(idx.backlinkRows(from)); srcs.add(from);
 	for (const src of srcs) {
-		const e = idx.get(src); if (!e || e.kind !== 'note') continue;
+		const e = idx.get(src); if (!e || (e.kind !== 'note' && e.kind !== 'canvas')) continue;
 		const L = A.level(e, v);
 		let text; try { text = readVault(src); } catch { continue; }
+		if (e.kind === 'canvas') {
+			// JSON Canvas: file nodes hold the full path; text nodes are markdown. Never write a path some readers can't see.
+			if (src === from || leaksTo(src, to)) continue;
+			let j; try { j = JSON.parse(text); } catch { continue; }
+			let n = 0;
+			for (const node of Array.isArray(j?.nodes) ? j.nodes : []) {
+				if (node?.type === 'file' && node.file === from) { node.file = to; n++; }
+				else if (node?.type === 'text' && typeof node.text === 'string') { const r = rewriteLinks(node.text, src, src, from, to, newName); if (r.n) { node.text = r.text; n += r.n; } }
+			}
+			if (!n) continue;
+			if (L < A.WRITE) { if (L >= A.TITLE) notUpdated.push({ path: src, title: e.title, reason: A.isReadOnlyArea(src) ? 'read-only copy' : 'you cannot edit it' }); continue; }
+			writes.push({ path: src, text: JSON.stringify(j, null, '\t') + '\n' }); updated.push(src);
+			continue;
+		}
 		// Into a folder some readers of src can't see: keep the bare name (never the hidden path) and leave relative links alone.
 		const hiddenTarget = src !== from && leaksTo(src, to);
 		const r = hiddenTarget ? rewriteLinks(text, src, src, from, to, mdExt(to.split('/').pop()), true) : rewriteLinks(text, src, src === from ? to : src, from, to, newName);
@@ -658,7 +675,50 @@ function tree(dir, v) {
 	return [...kids.values()].sort((a, b) => (order[a.type] - order[b.type]) || a.name.localeCompare(b.name, 'en', { sensitivity: 'base', numeric: true }));
 }
 
-function graph(v, center, depth = 1) {
+// ---- Tasks (2026.12.20) ----
+let taskCache = new Map();
+function tasksOf(e) {
+	const c = taskCache.get(e.path);
+	if (c && c.hash === e.hash) return c.items;
+	let text; try { text = readVault(e.path); } catch { return []; }
+	if (!/\[[^\]\n]\]/.test(text)) { taskCache.set(e.path, { hash: e.hash, items: [] }); return []; }
+	const body = splitFrontMatter(text).body; const lines = body.split('\n');
+	const items = taskLines(body).map((ln, i) => (ln >= 0 ? TK.parseTask(lines[ln], i, ln) : null)).filter(Boolean);
+	if (taskCache.size > 5000) taskCache = new Map();
+	taskCache.set(e.path, { hash: e.hash, items });
+	return items;
+}
+
+// ---- Bookmarks (2026.12.20): per person (prefs); shown only when the target is still visible to them ----
+function bookmarksOut(list, v) {
+	return list.map((b, i) => {
+		const o = { i, type: b.type, group: b.group || '' };
+		if (b.type === 'search') return { ...o, q: b.q, title: b.title || b.q };
+		if (b.type === 'folder') {
+			const ok = visible(v).some(({ e }) => e.path.startsWith(b.path + '/'));
+			return ok ? { ...o, path: b.path, title: b.title || b.path.split('/').pop() } : { ...o, missing: true, title: 'Missing folder' };
+		}
+		const e = idx.get(b.path); const L = e ? A.level(e, v) : idx.isAttachment(b.path) ? attachmentLevel(b.path, v) : A.NONE;
+		if (L < A.TITLE) return { ...o, missing: true, title: 'Missing note' };
+		return { ...o, path: b.path, sub: b.sub || '', title: b.title || (e ? e.title : b.path.split('/').pop()) + (b.sub ? ' › ' + b.sub : '') };
+	});
+}
+/** Obsidian's own bookmarks file is the vault owner's: only they may import it (it can name anything). */
+const obsBookmarksAllowed = (v) => (v.kind === 'local' || (v.owner && !A.restricted(v))) && fs.existsSync(path.join(VAULT, '.obsidian', 'bookmarks.json'));
+function obsBookmarks() {
+	const out = [];
+	const walk = (items, group) => { for (const it of items || []) {
+		if (out.length >= 300) return;
+		if (it.type === 'group') walk(it.items, String(it.title || group || '').slice(0, 80));
+		else if (it.type === 'file' && typeof it.path === 'string') out.push({ type: 'note', path: it.path, sub: typeof it.subpath === 'string' ? it.subpath.replace(/^#\^?/, '') : '', title: it.title || '', group });
+		else if (it.type === 'folder' && typeof it.path === 'string') out.push({ type: 'folder', path: it.path, title: it.title || '', group });
+		else if (it.type === 'search' && typeof it.query === 'string') out.push({ type: 'search', q: it.query, title: it.title || '', group });
+	} };
+	walk(obsJson('bookmarks.json').items, '');
+	return out;
+}
+
+function graph(v, center, depth = 1, orphans = false) {
 	const nodes = new Map(); const links = [];
 	const ok = (p) => { const e = idx.get(p); return e && A.level(e, v) >= A.TITLE ? e : null; };
 	const all = idx.allLinks();
@@ -677,10 +737,13 @@ function graph(v, center, depth = 1) {
 		for (const p of seen) { const e = ok(p); if (e) nodes.set(p, e); }
 	} else {
 		for (const l of all) { for (const p of [l.src, l.dst]) { if (!nodes.has(p)) { const e = ok(p); if (e) nodes.set(p, e); } } }
+		// 2026.12.20: notes without links too (the graph's "orphans" switch), only ones the viewer can see.
+		if (orphans) for (const { e } of visible(v)) if (!nodes.has(e.path) && !e.is_dir && ['note', 'base', 'canvas'].includes(e.kind) && A.level(e, v) >= A.TITLE) nodes.set(e.path, e);
 	}
 	for (const l of all) if (nodes.has(l.src) && nodes.has(l.dst)) links.push({ s: l.src, t: l.dst });
 	const group = (p) => { const s = p.split('/'); return A.isReadOnlyArea(p) ? s.slice(0, 2).join('/') : s[0]; };
-	return { nodes: [...nodes.values()].slice(0, 2000).map((e) => ({ id: e.path, title: e.title, group: group(e.path) })), links };
+	// Tags only for notes the viewer can read (group queries like tag:#x colour by them).
+	return { nodes: [...nodes.values()].slice(0, 3000).map((e) => ({ id: e.path, title: e.title, group: group(e.path), ...(e.tags?.length && A.level(e, v) >= A.READ ? { tags: e.tags } : {}) })), links };
 }
 
 function unlinked(p, v) {
@@ -760,7 +823,7 @@ function llmsTxt(v) {
 	t += `- [Search](${u}/api/v1/search?q=term): full-text search with snippets; \`limit\`, \`offset\`, \`prefix\`\n`;
 	t += `- [Note](${u}/api/v1/note?path=PATH): JSON with markdown, front-matter, backlinks and outline (\`render=0\` skips HTML)\n`;
 	t += `- [Raw](${u}/api/v1/raw?path=PATH): the markdown file itself\n`;
-	t += `- [Tags](${u}/api/v1/tags), [Recent](${u}/api/v1/recent), [Graph](${u}/api/v1/graph), [Backlinks](${u}/api/v1/backlinks?path=PATH) (with the linking line as \`context\`), [Outgoing links](${u}/api/v1/outgoing?path=PATH) (unresolved ones marked \`missing\`), [Random note](${u}/api/v1/random), [Properties](${u}/api/v1/properties) (every front-matter property with its type and count), [Base view](${u}/api/v1/base?path=PATH.base&view=NAME) (an Obsidian Bases view as rows; \`format=csv\`)\n\n`;
+	t += `- [Tags](${u}/api/v1/tags), [Recent](${u}/api/v1/recent), [Graph](${u}/api/v1/graph), [Backlinks](${u}/api/v1/backlinks?path=PATH) (with the linking line as \`context\`), [Outgoing links](${u}/api/v1/outgoing?path=PATH) (unresolved ones marked \`missing\`), [Random note](${u}/api/v1/random), [Properties](${u}/api/v1/properties) (every front-matter property with its type and count), [Base view](${u}/api/v1/base?path=PATH.base&view=NAME) (an Obsidian Bases view as rows; \`format=csv\`), [Tasks](${u}/api/v1/tasks?status=open) (\`- [ ]\` lines by note; \`status=open|done|all\`, \`before=YYYY-MM-DD\`, \`q\`), [Calendar](${u}/api/v1/calendar?month=YYYY-MM) (daily notes and tasks due), [Bookmarks](${u}/api/v1/bookmarks), [Trash](${u}/api/v1/trash) (deleted in the last 30 days; POST /api/v1/trash/restore {path} with write access), [AI preferences](${u}/api/v1/ai-preferences) (how the person likes AI agents to work and respond: a guide; read it first), graph \`?orphans=1\` or \`?path=PATH&depth=1-3\`\n\n`;
 	for (const [g, list] of groups) {
 		t += `## ${g} (${list.length})\n\n`;
 		for (const e of list.slice(0, 400)) t += `- [${e.title.replace(/[\[\]]/g, '')}](${u}/api/v1/raw?path=${encodeURIComponent(e.path)}): ${e.path}\n`;
@@ -796,7 +859,7 @@ function checkWritableAny(p, v) {
 	if (e0) throw refuse();
 }
 
-async function saveNote(p, content, v, { baseHash, message, allowRedact }) {
+async function saveNote(p, content, v, { baseHash, message, allowRedact, autosave = false }) {
 	checkWritablePath(p, v);
 	if (typeof content !== 'string' || content.length > 2 * 1024 * 1024) throw httpError(400, 'Content missing or too large');
 	const e = idx.get(p);
@@ -821,9 +884,49 @@ async function saveNote(p, content, v, { baseHash, message, allowRedact }) {
 		fs.renameSync(tmp, f);
 		quota.added(bytes);
 	});
-	const rev = await gitv.commit([p], message || `${e ? 'Edit' : 'Create'} ${p}`, v);
+	// Autosaves while typing: one history version per editing session (the same person's saves of this note within
+	// 10 minutes are folded into the last version, if nothing else was saved in between).
+	const rev = await gitv.commit([p], message || `${e ? 'Edit' : 'Create'} ${p}`, v, autosave && e ? { foldWithinMs: 10 * 60000, foldSubject: `Edit ${p}` } : {});
 	idx.update();
 	return { path: p, hash: idx.get(p)?.hash, rev, redacted: r.count || 0 };
+}
+
+// ---- Trash (recently deleted): built from the history, so nothing extra is stored. Kept 30 days in this list;
+// the history itself keeps old versions until "Clear history". Every item is checked with the viewer's rights on the
+// deleted note as it was (front-matter visibility included); hidden items look exactly like items that never existed. ----
+const TRASH_DAYS = 30;
+async function trashList(v) {
+	const out = [];
+	for (const it of await gitv.deleted(TRASH_DAYS)) {
+		if (out.length >= 200) break;
+		const p = it.path;
+		if (!p || p.split('/').some((x) => x.startsWith('.')) || idx.get(p) || fs.existsSync(vaultFile(p) || '/nonexistent-x')) continue;
+		const note = /\.(md|base|canvas)$/i.test(p);
+		if (!note && !(idx.IMAGE_EXT.test(p) || idx.MEDIA_EXT.test(p))) continue;
+		let L, title = p.split('/').pop().replace(/\.(md|markdown|base|canvas)$/i, '');
+		if (note) {
+			let text = ''; try { text = (await gitv.before(p, it.rev)).toString('utf8'); } catch { continue; }
+			const fm = /\.md$/i.test(p) ? splitFrontMatter(text).fm : {};
+			L = A.level({ path: p, kind: /\.base$/i.test(p) ? 'base' : /\.canvas$/i.test(p) ? 'canvas' : 'note', is_dir: false, fm }, v);
+			if (typeof fm.title === 'string' && fm.title.trim()) title = fm.title.trim().slice(0, 200);
+		} else L = attachmentLevel(p, v);
+		if (L < A.READ) continue;
+		let canRestore = true; try { if (note) checkWritablePath(p, v); else { if (v.kind === 'token') throw new Error('x'); checkWritableAny(p, v); } } catch { canRestore = false; }
+		out.push({ path: p, title, kind: note ? 'note' : 'file', deletedAt: it.at, by: it.author, rev: it.rev, canRestore });
+	}
+	return out;
+}
+async function trashRestore(p, v) {
+	const it = (await trashList(v)).find((x) => x.path === p);
+	if (!it) throw httpError(404, 'Not in the trash');
+	if (!it.canRestore) throw httpError(403, v.kind === 'token' ? 'This token cannot write there' : 'You cannot restore this here');
+	const buf = await gitv.before(p, it.rev);
+	if (it.kind === 'note') return { ...(await saveNote(p, buf.toString('utf8'), v, { message: `Restore ${p}`, allowRedact: true })), restored: true };
+	const f = vaultFile(p); if (!f) throw httpError(400, 'bad path');
+	await quota.serial(() => { quota.checkRoom(buf.length); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, buf); quota.added(buf.length); });
+	const rev = await gitv.commit([p], `Restore ${p}`, v);
+	idx.update();
+	return { path: p, rev, restored: true };
 }
 
 // ---- dnAI-e (and other) imports ----
@@ -920,7 +1023,7 @@ function serveStatic(req, res, rel) {
 	send(res, 200, fs.readFileSync(f), { 'Content-Type': ct, 'Cache-Control': 'public, max-age=31536000, immutable' });
 }
 
-const APP_ROUTES = /^\/(?:$|n\/|f\/|search$|tags(?:\/|$)|graph$|recent$|settings$|edit\/|new$|history\/|random$|today$|daily\/|clip$)/;
+const APP_ROUTES = /^\/(?:$|n\/|f\/|search$|tags(?:\/|$)|graph$|recent$|settings$|edit\/|new$|history\/|random$|today$|daily\/|clip$|tasks$|calendar$|trash$|bookmarks$)/;
 
 // ---- Public static folders (config mounts), e.g. a download page ----
 const MOUNT_TYPES = { ...STATIC_TYPES, '.html': 'text/html; charset=utf-8', '.json': 'application/json; charset=utf-8', '.sh': 'text/plain; charset=utf-8', '.ps1': 'text/plain; charset=utf-8',
@@ -949,7 +1052,7 @@ function serveMount(req, res, prefix, dir, rest) {
 }
 
 // ---- Images in the vault (shown in notes; the viewer must be able to read the note's folder) ----
-const IMG_TYPES = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.avif': 'image/avif',
+const IMG_TYPES = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.avif': 'image/avif', '.svg': 'image/svg+xml', '.ico': 'image/x-icon',
 	'.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.ogg': 'audio/ogg', '.oga': 'audio/ogg', '.wav': 'audio/wav', '.flac': 'audio/flac',
 	'.webm': 'video/webm', '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.mov': 'video/quicktime', '.ogv': 'video/ogg', '.pdf': 'application/pdf' };
 /** Attachments in the vault (images, audio, video, PDF). The viewer must be able to read that path. Range requests
@@ -963,6 +1066,11 @@ function serveVaultImage(req, res, v, rel) {
 	baseHeaders(res);
 	const type = IMG_TYPES[path.extname(f).toLowerCase()] || 'application/octet-stream';
 	const h = { 'Content-Type': type, 'Cache-Control': 'private, max-age=300', 'Accept-Ranges': 'bytes' };
+	if (type === 'image/svg+xml') {
+		// SVG can carry script: opened directly it runs in a sandbox with no script, no fetches and no framing (2026.12.19).
+		res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; sandbox; frame-ancestors 'none'");
+		h['Content-Disposition'] = `inline; filename="${p.split('/').pop().replace(/[^\w. -]/g, '_')}"`;
+	}
 	if (type === 'application/pdf') {
 		h['Content-Disposition'] = `inline; filename="${p.split('/').pop().replace(/[^\w. -]/g, '_')}"`;
 		// Our own pages may show it in a frame (desktop PDF viewer); nobody else may.
@@ -1003,7 +1111,7 @@ async function api(req, res, url, ctx) {
 	const publicMode = !v.allowed && v.kind === 'anon' && config().public.enabled;
 	if (!v.allowed && !publicMode) return json(res, session ? 403 : 401, { error: session ? 'Your account does not have access yet' : 'Sign in first', login: '/auth/login' });
 	// Tokens may write only through these, and only with a write scope (checked per path in saveNote).
-	const tokenWrite = !!token && ['/api/v1/note', '/api/v1/note/append', '/api/v1/daily'].includes(p0) && (token.scopes.write || []).length > 0;
+	const tokenWrite = !!token && ['/api/v1/note', '/api/v1/notes/batch', '/api/v1/note/append', '/api/v1/daily', '/api/v1/ai-preferences', '/api/v1/trash/restore'].includes(p0) && (token.scopes.write || []).length > 0;
 	if (token && method !== 'GET' && method !== 'HEAD' && p0 !== '/api/v1/import' && !tokenWrite) return json(res, 405, { error: 'This token is read-only' });
 	const write = method !== 'GET' && method !== 'HEAD';
 	if (write && p0 !== '/api/v1/import') {
@@ -1011,7 +1119,8 @@ async function api(req, res, url, ctx) {
 		else {
 			if (!session) throw httpError(401, 'Sign in first');
 			checkCsrf(req, session);
-			if (!rateLimit('w:' + session.id, 60, 30)) throw httpError(429, 'Too many changes; wait a minute');
+			// Upload pieces have their own pace: a large export is hundreds of them.
+			if (p0 === '/api/v1/chat-import/chunk' ? !rateLimit('ci:' + session.id, 240, 60) : !rateLimit('w:' + session.id, 60, 30)) throw httpError(429, 'Too many changes; wait a minute');
 		}
 	}
 	const path_ = () => { const p = cleanPath(q.get('path') || ''); if (!p) throw httpError(400, 'path required'); return p; };
@@ -1024,7 +1133,8 @@ async function api(req, res, url, ctx) {
 		const lim = A.restricted(v) ? 0 : quota.limit();
 		return json(res, 200, { kind: v.kind, uid: v.uid, name: v.name || '', editor: v.editor, team: v.team, csrf: session?.csrf, version: VERSION, personalRoots: ownZones(v.uid), owner: !!v.owner || v.kind === 'local',
 			mode, hosted: mode === 'hosted', workspace: WORKSPACE, people: (mode === 'local' || oidc) && !!v.owner, quota: lim, used: lim ? quota.usage() : 0, restricted: A.restricted(v), readOnlyRules: A.readOnlyRuleFolders(v),
-			exposed: mode === 'none' && (!!(req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for']) || (!isLoopback(req) && INSTALL !== 'docker')), uploads: true, export: !!session && v.editor, editorMode: v.uid ? A.getPrefs(v.uid).editor || '' : '',
+			exposed: mode === 'none' && (!!(req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for']) || (!isLoopback(req) && INSTALL !== 'docker')), uploads: true, export: !!session && v.editor, editorMode: v.uid ? A.getPrefs(v.uid).editor || '' : '', gettingStarted: v.uid ? A.getPrefs(v.uid).gettingStarted || '' : '',
+			privateFolders: (v.owner || v.kind === 'local') && !A.restricted(v) ? A.privateFolders() : [],
 			publicEnabled: !!c.public.enabled, issuer: oidc ? c.oidc.issuer : '', siteName: c.siteName, description: c.description, history: gitv.enabled(), hubSync: oidc && !!c.hubSync && !auth.isPublicClient(),
 			hubLogout: oidc && !auth.isPublicClient(), cookieDomain: c.themeCookieDomain || '', appsUrl: oidc && auth.isPublicClient() ? `${c.oidc.issuer}/wp-login.php?action=dnaie_account&tab=apps` : '', readOnlyFolders: c.readOnlyFolders || [] });
 	}
@@ -1033,7 +1143,7 @@ async function api(req, res, url, ctx) {
 		if (token || !session) throw httpError(403, 'Uploads need a signed-in person');
 		const cu = config().uploads || {};
 		const max = Math.max(1, Number(cu.maxBytes) || 10485760);
-		const m = /^(.{1,80}?)\.(png|jpe?g|gif|webp|avif|mp3|m4a|ogg|wav|flac|webm|mp4|mov|pdf)$/i.exec(String(q.get('name') || '').trim());
+		const m = /^(.{1,80}?)\.(png|jpe?g|gif|webp|avif|svg|ico|mp3|m4a|ogg|wav|flac|webm|mp4|mov|pdf)$/i.exec(String(q.get('name') || '').trim());
 		if (!m) throw httpError(415, 'Only images, audio, video or PDF files can be uploaded');
 		const ext = m[2].toLowerCase() === 'jpeg' ? 'jpg' : m[2].toLowerCase();
 		// Folder: ?dir=, else Obsidian's attachmentFolderPath (./x = next to the note), else uploads.folder.
@@ -1058,7 +1168,10 @@ async function api(req, res, url, ctx) {
 			mp4: (b) => b.toString('latin1', 4, 8) === 'ftyp', mov: (b) => b.toString('latin1', 4, 8) === 'ftyp' || b.toString('latin1', 4, 8) === 'moov',
 			ogg: (b) => b.toString('latin1', 0, 4) === 'OggS', wav: (b) => b.toString('latin1', 0, 4) === 'RIFF' && b.toString('latin1', 8, 12) === 'WAVE',
 			flac: (b) => b.toString('latin1', 0, 4) === 'fLaC', webm: (b) => b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3,
-			pdf: (b) => b.toString('latin1', 0, 5) === '%PDF-' };
+			pdf: (b) => b.toString('latin1', 0, 5) === '%PDF-',
+			// SVG: text whose first element is <svg> (served sandboxed, see serveVaultImage); ICO: the icon header.
+			svg: (b) => /^(\uFEFF)?\s*(<\?xml[^>]*\?>\s*)?(<!--[\s\S]*?-->\s*)*(<!DOCTYPE svg[^>]*>\s*)?<svg[\s>]/i.test(b.toString('utf8', 0, 4096)),
+			ico: (b) => b.length > 6 && b[0] === 0 && b[1] === 0 && b[2] === 1 && b[3] === 0 };
 		if (!MAGIC[ext](body)) throw httpError(415, `That file is not a ${ext.toUpperCase()} file`);
 		// Keep readable names ("Pasted image 20261208221500.png", as Obsidian names them); no path or link characters.
 		const base = m[1].normalize('NFC').replace(/[^\p{L}\p{N} _().-]+/gu, '-').replace(/\s+/g, ' ').replace(/^[\s.-]+|[\s.-]+$/g, '').slice(0, 60) || 'file';
@@ -1298,7 +1411,83 @@ async function api(req, res, url, ctx) {
 	case 'GET /api/v1/graph': {
 		const c = q.get('path') ? cleanPath(q.get('path')) : '';
 		if (c && levelOf(c, v) < A.TITLE) return notFound();
-		return json(res, 200, graph(v, c, Number(q.get('depth')) || 1));
+		return json(res, 200, graph(v, c, Number(q.get('depth')) || 1, q.get('orphans') === '1'));
+	}
+	case 'GET /api/v1/tasks': {
+		// Tasks from every note the viewer can read. ?status=open|done|all &before=YYYY-MM-DD &q=words &path=one note.
+		const today = /^\d{4}-\d{2}-\d{2}$/.test(q.get('today') || '') ? q.get('today') : D.iso(nowFrom({}));
+		const f = { status: ['open', 'done', 'all'].includes(q.get('status')) ? q.get('status') : 'open', before: /^\d{4}-\d{2}-\d{2}$/.test(q.get('before') || '') ? q.get('before') : '', q: String(q.get('q') || '').slice(0, 200) };
+		const only = q.get('path') ? cleanPath(q.get('path')) : '';
+		const groups = []; let total = 0;
+		const limit = Math.min(2000, Number(q.get('limit')) || 500);
+		for (const { e, L } of visible(v)) {
+			if (L < A.READ || e.kind !== 'note' || (only && e.path !== only)) continue;
+			const items = TK.sortTasks(tasksOf(e).filter((t) => TK.matchTask(t, f)), today);
+			if (!items.length) continue;
+			total += items.length;
+			groups.push({ path: e.path, title: e.title, hash: e.hash, writable: L === A.WRITE && !token, items });
+		}
+		const rank = (g) => { const t = g.items[0]; return t.done ? 3 : t.due && t.due < today ? 0 : t.due ? 1 : 2; };
+		groups.sort((a, b) => rank(a) - rank(b) || String(a.items[0].due || '9').localeCompare(String(b.items[0].due || '9')) || a.title.localeCompare(b.title));
+		let n = 0; const out = [];
+		for (const g of groups) { if (n >= limit) break; out.push(g); n += g.items.length; }
+		return json(res, 200, { today, filters: f, total, groups: out });
+	}
+	case 'GET /api/v1/calendar': {
+		// One month: daily notes (and weekly/monthly notes, Obsidian Periodic Notes names) the viewer can see, tasks due per day
+		// from notes they can read. ?month=YYYY-MM.
+		const m = /^(\d{4})-(\d{2})$/.exec(q.get('month') || '');
+		const now = D.fromIso(q.get('today')) || nowFrom({}); const y = m ? +m[1] : now.y, mo = m ? +m[2] : now.m;
+		if (mo < 1 || mo > 12 || y < 1900 || y > 2200) throw httpError(400, 'month is YYYY-MM');
+		const seen = (p) => { const e = p && idx.get(p); return e && A.level(e, v) >= A.TITLE ? e : null; };
+		const days = {};
+		const last = new Date(Date.UTC(y, mo, 0)).getUTCDate();
+		for (let d = 1; d <= last; d++) { const t = { y, m: mo, d }; const e = seen(dailyPath(t)); if (e) days[D.iso(t)] = { note: e.path }; }
+		const from = D.iso({ y, m: mo, d: 1 }), to = D.iso({ y, m: mo, d: last });
+		for (const { e, L } of visible(v)) {
+			if (L < A.READ || e.kind !== 'note') continue;
+			for (const t of tasksOf(e)) if (t.due && t.due >= from && t.due <= to && !t.done && !t.cancelled) { const k = t.due; (days[k] ||= {}).tasks = (days[k].tasks || 0) + 1; }
+		}
+		const c = dailyConf(); const per = (fmt, t) => { const p = cleanPath((c.folder ? c.folder + '/' : '') + D.format(t, fmt) + '.md'); return seen(p)?.path || ''; };
+		const weeks = {};
+		for (let d = 1; d <= last; d += 1) { const t = { y, m: mo, d }; const k = D.format(t, 'GGGG-[W]WW'); if (!(k in weeks)) weeks[k] = per('GGGG-[W]WW', t); }
+		return json(res, 200, { month: `${y}-${String(mo).padStart(2, '0')}`, today: D.iso(now), days, weeks, monthNote: per('YYYY-MM', { y, m: mo, d: 1 }), canCreate: A.folderCap(v, dailyPath({ y, m: mo, d: 1 }) || '') === A.WRITE && !token });
+	}
+	case 'GET /api/v1/bookmarks': {
+		if (!v.uid) return notFound();
+		return json(res, 200, { items: bookmarksOut(A.getPrefs(v.uid).bookmarks || [], v), canImport: !!obsBookmarksAllowed(v) });
+	}
+	case 'POST /api/v1/bookmarks': {
+		// Whole list replaced (the UI sends it after a star, drag or removal); each person has their own.
+		if (!v.uid || token) throw httpError(403, 'Bookmarks belong to a signed-in person');
+		const b = await readJson(req);
+		let list = Array.isArray(b.items) ? b.items : A.getPrefs(v.uid).bookmarks || [];
+		if (b.add) list = [...list.filter((x) => JSON.stringify(A.cleanBookmark(x)) !== JSON.stringify(A.cleanBookmark(b.add))), b.add];
+		if (b.importObsidian) {
+			if (!obsBookmarksAllowed(v)) throw httpError(403, 'Only the workspace owner can import Obsidian bookmarks');
+			list = [...list, ...obsBookmarks()];
+		}
+		const cur = A.getPrefs(v.uid);
+		const next = A.setPrefs(v.uid, { ...cur, bookmarks: list });
+		return json(res, 200, { items: bookmarksOut(next.bookmarks || [], v) });
+	}
+	case 'GET /api/v1/ai-preferences': {
+		// The person's AI preferences (theirs, or the token owner's): a guide for agents, not rules the server enforces.
+		if (!v.uid) return notFound();
+		const p = A.getPrefs(v.uid);
+		return json(res, 200, { text: p.aiPrefs || '', updated: p.aiPrefsMeta?.at || 0, by: p.aiPrefsMeta?.by || '', max: 8000 });
+	}
+	case 'PUT /api/v1/ai-preferences': {
+		// Set by the person in Settings, or by an agent token with write access (e.g. "remember that I prefer…").
+		// mode "add" appends a line, "replace" (default) sets the whole text; empty clears it. Who changed it is kept.
+		if (!v.uid) throw httpError(403, 'AI preferences belong to a signed-in person');
+		const b = await readJson(req);
+		const cur = A.getPrefs(v.uid);
+		const add = String(b.text ?? '').replace(/\r\n?/g, '\n');
+		const text = b.mode === 'add' ? [cur.aiPrefs || '', add.trim()].filter(Boolean).join('\n') : add;
+		if (text.length > 8000) throw httpError(413, 'AI preferences can be at most 8000 characters');
+		const next = A.setPrefs(v.uid, { ...cur, aiPrefs: text, aiPrefsMeta: { at: Date.now(), by: token ? `agent token "${token.name}"` : 'you, in Settings' } });
+		return json(res, 200, { text: next.aiPrefs || '', updated: next.aiPrefsMeta?.at || 0, by: next.aiPrefsMeta?.by || '' });
 	}
 	case 'GET /api/v1/history': {
 		const p = path_(); if (levelOf(p, v) < A.READ) return notFound();
@@ -1408,7 +1597,32 @@ async function api(req, res, url, ctx) {
 		const b = await readJson(req, 3 * 1024 * 1024);
 		const p = cleanPath(String(b.path || ''));
 		if (!p) throw httpError(400, 'path required');
-		return json(res, 200, await saveNote(p, b.content, v, { baseHash: b.baseHash, message: b.message, allowRedact: !!b.allowRedact }));
+		return json(res, 200, await saveNote(p, b.content, v, { baseHash: b.baseHash, message: b.message, allowRedact: !!b.allowRedact, autosave: !!b.autosave }));
+	}
+	// Many notes in one request (agents writing a set of notes): the same checks as one note, one result each.
+	case 'POST /api/v1/notes/batch': {
+		if (!rateLimit('wb:' + (token ? token.id : session.id), 12, 6)) throw httpError(429, 'Too many changes; wait a minute');
+		const b = await readJson(req, 6 * 1024 * 1024); const notes = Array.isArray(b.notes) ? b.notes : [];
+		if (!notes.length || notes.length > 25) throw httpError(400, 'Send 1 to 25 notes');
+		const results = [];
+		for (const n of notes) {
+			const p = cleanPath(String(n?.path || ''));
+			try { if (!p) throw httpError(400, 'path required'); results.push({ ok: true, ...(await saveNote(p, n.content, v, { baseHash: n.baseHash, message: b.message, allowRedact: !!n.allowRedact })) }); } catch (e) {
+				if (!e.status || e.status >= 500 && e.status !== 507) { console.error('batch:', e.stack || e.message); results.push({ ok: false, path: p || '', error: 'Something went wrong' }); } else results.push({ ok: false, path: p || '', error: e.message, ...(e.extra || {}) });
+			}
+		}
+		return json(res, 200, { saved: results.filter((r) => r.ok).length, results });
+	}
+	case 'GET /api/v1/chat-import': case 'POST /api/v1/chat-import/start': case 'PUT /api/v1/chat-import/chunk': case 'POST /api/v1/chat-import/finish': case 'POST /api/v1/chat-import/cancel': {
+		// The owner in person only: never a token, a member or a guest.
+		if (token || !session || !(v.owner || v.kind === 'local') || A.restricted(v)) return notFound();
+		const what = p0.split('/')[4] || 'status';
+		if (what === 'status') return json(res, 200, chatimport.status());
+		if (what === 'chunk') return json(res, 200, await chatimport.chunk(req, { id: String(q.get('id') || ''), at: q.get('at') }));
+		const b = await readJson(req, 4096);
+		if (what === 'start') return json(res, 200, chatimport.start(b));
+		if (what === 'finish') return json(res, 200, chatimport.finish(String(b.id || ''), v));
+		chatimport.clear(); return json(res, 200, chatimport.status());
 	}
 	case 'POST /api/v1/note/append': {
 		const b = await readJson(req, 3 * 1024 * 1024);
@@ -1453,6 +1667,34 @@ async function api(req, res, url, ctx) {
 		const rev = await gitv.commit([p], `Delete ${p}`, v);
 		idx.update();
 		return json(res, 200, { ok: true, rev });
+	}
+	case 'GET /api/v1/folders': {
+		// Folders the viewer may create notes in (for the editor's folder picker): only from notes they can see, and only
+		// where a new note would be allowed, so it says nothing about hidden folders.
+		const dirs = new Set();
+		for (const { e, L } of visible(v)) { if (L < A.TITLE) continue; const parts = e.path.split('/'); for (let i = 1; i < parts.length; i++) dirs.add(parts.slice(0, i).join('/')); }
+		const out = [...dirs].filter((d) => { try { checkWritablePath(d + '/x-new-note.md', v); return true; } catch { return false; } }).sort((a, b) => a.localeCompare(b));
+		return json(res, 200, { folders: out.slice(0, 2000) });
+	}
+	case 'GET /api/v1/private-folders': {
+		// Only the owner (never a token) sees or sets which folders are "Only me".
+		if (token || !(v.kind === 'local' || v.owner) || A.restricted(v)) return notFound();
+		const tops = new Set(); for (const e of idx.all().values()) if (e.path.includes('/')) tops.add(e.path.split('/')[0]);
+		return json(res, 200, { folders: A.privateFolders(), tops: [...tops].filter((x) => !x.startsWith('.')).sort((a, b) => a.localeCompare(b, 'en', { sensitivity: 'base' })), shared: open().prepare('SELECT COUNT(*) n FROM members').get().n > 0 });
+	}
+	case 'PUT /api/v1/private-folders': {
+		if (token || !(v.kind === 'local' || v.owner) || A.restricted(v)) return notFound();
+		const b = await readJson(req);
+		const list = [...new Set((Array.isArray(b.folders) ? b.folders : []).map((f) => cleanPath(String(f || '').replace(/^\/+|\/+$/g, ''))).filter((f) => f && !f.split('/').some((x) => x.startsWith('.'))))].slice(0, 50);
+		writeConfig({ privateFolders: list }); bumpAccess();
+		return json(res, 200, { folders: A.privateFolders() });
+	}
+	case 'GET /api/v1/trash': if (!v.allowed) return notFound(); return json(res, 200, { days: TRASH_DAYS, history: gitv.enabled(), items: await trashList(v) });
+	case 'POST /api/v1/trash/restore': {
+		if (!v.allowed) return notFound();
+		const b = await readJson(req); const p = cleanPath(String(b.path || ''));
+		if (!p) throw httpError(400, 'path required');
+		return json(res, 200, await trashRestore(p, v));
 	}
 	case 'POST /api/v1/note/rename': {
 		const b = await readJson(req); const from = cleanPath(String(b.from || '')); const to = cleanPath(String(b.to || ''));

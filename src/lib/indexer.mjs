@@ -13,9 +13,9 @@ import { isMarkdown, isTextDoc, MAX_TEXT } from './rules.mjs';
 const entries = new Map();
 // Images in the vault (for ![[embeds]] and ![](relative.png)): lower-case file name -> [paths].
 const attachments = new Map();
-export const IMAGE_EXT = /\.(png|jpe?g|gif|webp|avif)$/i;
+export const IMAGE_EXT = /\.(png|jpe?g|gif|webp|avif|svg|ico)$/i;
 export const MEDIA_EXT = /\.(mp3|m4a|ogg|oga|wav|flac|webm|mp4|m4v|mov|ogv|pdf)$/i;
-const ATTACH_EXT = /\.(png|jpe?g|gif|webp|avif|mp3|m4a|ogg|oga|wav|flac|webm|mp4|m4v|mov|ogv|pdf)$/i;
+const ATTACH_EXT = /\.(png|jpe?g|gif|webp|avif|svg|ico|mp3|m4a|ogg|oga|wav|flac|webm|mp4|m4v|mov|ogv|pdf)$/i;
 let generation = 0;
 let resolver = null;
 
@@ -23,8 +23,8 @@ export const gen = () => generation;
 export const all = () => entries;
 export const get = (p) => entries.get(p);
 
-// Bump when what the indexer extracts changes, so every file is read again once (3: aliases, links in front-matter, comments; 4: attachment links).
-const INDEX_FORMAT = '4';
+// Bump when what the indexer extracts changes, so every file is read again once (3: aliases, links in front-matter, comments; 4: attachment links; 5: titles keep underscores inside words).
+const INDEX_FORMAT = '5';
 function load() {
 	if (entries.size) return;
 	const db = open();
@@ -95,9 +95,14 @@ export function update() {
 		let st;
 		try { st = fs.statSync(path.join(VAULT, rel)); } catch { continue; }
 		const cur = entries.get(rel);
-		if (cur && cur.size === st.size && cur.mtime === Math.round(st.mtimeMs) && ['note', 'text', 'base', 'canvas'].includes(cur.kind)) continue;
+		const sm = Math.round(st.mtimeMs);
+		// meta.sm = the file's own mtime (to spot changes); mtime = when the CONTENT last changed (what people see).
+		if (cur && cur.size === st.size && (cur.meta?.sm ?? cur.mtime) === sm && ['note', 'text', 'base', 'canvas'].includes(cur.kind)) continue;
 		if (st.size > MAX_TEXT) continue;
 		const text = fs.readFileSync(path.join(VAULT, rel), 'utf8');
+		const hash = sha256(text).slice(0, 16);
+		// Only the timestamp moved (a sync rewrote the same bytes, a checkout, a restore, touch): keep the old change time.
+		const shown = cur && cur.hash === hash && cur.mtime && ['note', 'text', 'base', 'canvas'].includes(cur.kind) ? Math.min(cur.mtime, sm) : sm;
 		const md = isMarkdown(rel);
 		// Obsidian Bases (.base, YAML) and JSON Canvas (.canvas): indexed as their own kinds. A canvas's file nodes count
 		// as links (backlinks, graph); its text nodes are searchable.
@@ -111,17 +116,17 @@ export function update() {
 				links = [...new Set(nodes.filter((n) => n && n.type === 'file' && typeof n.file === 'string').map((n) => n.file))].map((raw) => ({ raw, kind: 'wiki' }));
 				links.push(...wikiTargets(stripComments(body)).map((raw) => ({ raw, kind: 'wiki' })));
 			}
-			changed.push({ path: rel, kind: special, is_dir: false, title: rel.split('/').pop().replace(/\.(base|canvas)$/i, ''), size: st.size, mtime: Math.round(st.mtimeMs),
-				hash: sha256(text).slice(0, 16), fm: {}, tags: [], origin: '', meta: {}, body, links });
+			changed.push({ path: rel, kind: special, is_dir: false, title: rel.split('/').pop().replace(/\.(base|canvas)$/i, ''), size: st.size, mtime: shown,
+				hash, fm: {}, tags: [], origin: '', meta: { sm }, body, links });
 			continue;
 		}
 		const { fm, body } = md ? splitFrontMatter(text) : { fm: {}, body: text };
 		const tags = md ? [...new Set([...fmTags(fm), ...inlineTags(body)])] : [];
-		const meta = {};
+		const meta = { sm };
 		if (fm.source || fm.origin) meta.origin = String(fm.origin || fm.source);
 		changed.push({
-			path: rel, kind: md ? 'note' : 'text', is_dir: false, title: titleFor(rel, fm, body), size: st.size, mtime: Math.round(st.mtimeMs),
-			hash: sha256(text).slice(0, 16), fm, tags, origin: origins.get(rel) || (typeof fm.origin === 'string' ? fm.origin : ''), meta, body,
+			path: rel, kind: md ? 'note' : 'text', is_dir: false, title: titleFor(rel, fm, body), size: st.size, mtime: shown,
+			hash, fm, tags, origin: origins.get(rel) || (typeof fm.origin === 'string' ? fm.origin : ''), meta, body,
 			links: md ? (() => { const b = stripComments(body); return [...wikiTargets(b).map((raw) => ({ raw, kind: 'wiki' })), ...mdLinkTargets(b).map((raw) => ({ raw, kind: 'md' })), ...fmLinkTargets(fm).map((raw) => ({ raw, kind: 'wiki' })), ...mdAttachTargets(b).map((raw) => ({ raw, kind: 'img' }))]; })() : [],
 		});
 	}

@@ -16,7 +16,7 @@ import fs from 'node:fs';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = "2026.12.17";
+const VERSION = "2026.12.31";
 const URL_ = String(process.env.NOTES_URL || 'http://localhost:8137').replace(/\/+$/, '');
 const DEFAULT_WS = String(process.env.NOTES_WORKSPACE || '').trim();
 function token() {
@@ -124,6 +124,26 @@ const READ_TOOLS = [
 			const n = await get('/api/v1/note?' + q({ path: d.path, render: 0 }), a);
 			return `Daily note ${d.date} (${d.path}, hash ${n.hash}); previous ${d.prev}, next ${d.next}\n\n---\n${n.markdown ?? ''}`;
 		} },
+	{ name: 'tasks', description: 'Tasks (- [ ] lines) across the notes this token can read, grouped by note; overdue (📅 date in the past) first. status open (default), done or all; before = due before YYYY-MM-DD; path = one note.',
+		inputSchema: { type: 'object', properties: { status: { type: 'string', enum: ['open', 'done', 'all'] }, before: { type: 'string', description: 'YYYY-MM-DD' }, query: { type: 'string' }, path: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: 2000 }, ...WS } },
+		run: async (a) => {
+			const r = await get('/api/v1/tasks?' + q({ status: a.status, before: a.before, q: a.query, path: a.path, limit: a.limit || 300 }), a);
+			if (!r.groups.length) return `No ${r.filters.status === 'all' ? '' : r.filters.status + ' '}tasks.`;
+			const one = (t) => `  - [${t.status}] ${t.text}${t.due ? ` 📅 ${t.due}${!t.done && t.due < r.today ? ' (overdue)' : ''}` : ''}${t.completed ? ` ✅ ${t.completed}` : ''}${t.priority ? ` (${t.priority})` : ''}`;
+			return `${r.total} task(s), today ${r.today}:\n` + r.groups.map((g) => `- ${g.title} — ${g.path}\n${g.items.map(one).join('\n')}`).join('\n');
+		} },
+	{ name: 'bookmarks', description: 'The bookmarks of the person this token belongs to (notes, headings, folders, saved searches), by group.',
+		inputSchema: { type: 'object', properties: { ...WS } },
+		run: async (a) => {
+			const r = await get('/api/v1/bookmarks', a);
+			return r.items.filter((b) => !b.missing).map((b) => `- ${b.group ? `[${b.group}] ` : ''}${b.type === 'search' ? `search "${b.q}"` : `${b.title} — ${b.path}${b.sub ? '#' + b.sub : ''}`}`).join('\n') || 'No bookmarks.';
+		} },
+	{ name: 'preferences', description: 'The AI preferences of the person this connection belongs to: how they like AI agents to work and respond. A guide, not strict rules. Read them at the start of a session if you have not seen them.',
+		inputSchema: { type: 'object', properties: { ...WS } },
+		run: async (a) => { const r = await get('/api/v1/ai-preferences', a); return r.text ? `AI preferences (a guide, not strict rules; last changed ${when(r.updated)}${r.by ? ' by ' + r.by : ''}):\n\n${r.text}` : 'No AI preferences set yet. The person can add them in Settings → AI preferences, or ask you to (set_preferences).'; } },
+	{ name: 'trash', description: 'Notes and files deleted in the last 30 days that this connection can see (restore one with restore).',
+		inputSchema: { type: 'object', properties: { ...WS } },
+		run: async (a) => { const r = await get('/api/v1/trash', a); return r.items.map((x) => `- ${x.title} — ${x.path} (deleted ${when(x.deletedAt)}${x.by ? ' by ' + x.by : ''}${x.canRestore ? '' : '; cannot be restored with this connection'})`).join('\n') || (r.history ? 'The trash is empty.' : 'History is off on this install, so there is no trash.'); } },
 	{ name: 'workspaces', description: 'Workspaces this connection can reach (pass the id as workspace to other tools).',
 		inputSchema: { type: 'object', properties: {} },
 		run: async () => { const r = await call('/api/v1/workspaces'); return r.workspaces.map((w) => `- ${w.id}: ${w.name}${w.home ? ' (default)' : w.write ? ' (read + write)' : ' (read only)'}`).join('\n'); } },
@@ -132,9 +152,18 @@ const READ_TOOLS = [
 		run: async (a) => { const t = await about(a.workspace); const s = t.scopes; return `Connected to ${t.site} ${t.version} at ${where}${t.workspace ? `, workspace ${t.workspace}` : ''}, as token "${t.name}".\nReads: ${(s.read || []).map((x) => x || 'everything outside Personal').join(', ') || 'nothing outside Personal'}${s.personal?.length ? '; Personal: ' + s.personal.join(', ') : ''}${t.limited ? ' (limited to what its person may see here)' : ''}.\nWrites: ${(s.write || []).length ? s.write.map((x) => x || 'everywhere it can read').join(', ') : 'nothing (read-only)'}${t.readOnly?.length ? `; read-only: ${t.readOnly.join(', ')}` : ''}.${t.expires ? `\nExpires ${when(t.expires)}.` : ''}`; } },
 ];
 const WRITE_TOOLS = [
+	{ name: 'set_preferences', description: 'Change the AI preferences of the person this connection belongs to. Only when they ask you to remember how they like things done. mode "add" (default) adds a line; "replace" sets the whole text (read preferences first and keep what they still want).',
+		inputSchema: { type: 'object', properties: { text: { type: 'string' }, mode: { type: 'string', enum: ['add', 'replace'] }, ...WS }, required: ['text'] },
+		run: async (a) => { const r = await get('/api/v1/ai-preferences', a, { method: 'PUT', body: { text: a.text, mode: a.mode === 'replace' ? 'replace' : 'add' } }); return `Saved. The AI preferences are now ${r.text.length} characters long.`; } },
 	{ name: 'write', description: 'Create a note or replace its whole content (markdown). Only in folders this token may write. Every save is kept in the history. Pass base_hash from get when editing.',
 		inputSchema: { type: 'object', properties: { path: { type: 'string', description: 'e.g. Team/Meeting 2026-12-08.md (must end in .md)' }, content: { type: 'string' }, base_hash: { type: 'string' }, message: { type: 'string', description: 'Short history message' }, redact_secrets: { type: 'boolean' }, ...WS }, required: ['path', 'content'] },
 		run: async (a) => { const r = await get('/api/v1/note', a, { method: 'PUT', body: { path: a.path, content: a.content, baseHash: a.base_hash, message: a.message, allowRedact: !!a.redact_secrets } }); return `Saved ${r.path} (hash ${r.hash})${r.redacted ? `, ${r.redacted} secret-looking part(s) redacted` : ''}.`; } },
+	{ name: 'write_many', description: 'Create or replace up to 25 notes in one call (same rules as write; each note succeeds or fails by itself). Use it for sets of notes; keep one call under about 5 MB.',
+		inputSchema: { type: 'object', properties: { notes: { type: 'array', minItems: 1, maxItems: 25, items: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' }, base_hash: { type: 'string', description: 'From get, when replacing a note' }, redact_secrets: { type: 'boolean' } }, required: ['path', 'content'] } }, message: { type: 'string', description: 'Short history message' }, ...WS }, required: ['notes'] },
+		run: async (a) => { const r = await get('/api/v1/notes/batch', a, { method: 'POST', body: { message: a.message, notes: (a.notes || []).map((n) => ({ path: n.path, content: n.content, baseHash: n.base_hash, allowRedact: !!n.redact_secrets })) } }); return `Saved ${r.saved} of ${r.results.length}.\n` + r.results.map((x) => (x.ok ? `- ${x.path} (hash ${x.hash})` : `- NOT SAVED ${x.path}: ${x.error}`)).join('\n'); } },
+	{ name: 'restore', description: 'Bring back a deleted note from the trash (see trash), at its old path.',
+		inputSchema: { type: 'object', properties: { path: { type: 'string' }, ...WS }, required: ['path'] },
+		run: async (a) => { const r = await get('/api/v1/trash/restore', a, { method: 'POST', body: { path: a.path } }); return `Restored ${r.path}${r.hash ? ` (hash ${r.hash})` : ''}.`; } },
 	{ name: 'append', description: 'Add text to the end of a note (creates it if missing). Good for logs and running notes.',
 		inputSchema: { type: 'object', properties: { path: { type: 'string' }, text: { type: 'string' }, title: { type: 'string', description: 'Heading if the note is new' }, message: { type: 'string' }, redact_secrets: { type: 'boolean' }, ...WS }, required: ['path', 'text'] },
 		run: async (a) => { const r = await get('/api/v1/note/append', a, { method: 'POST', body: { path: a.path, text: a.text, title: a.title, message: a.message, allowRedact: !!a.redact_secrets } }); return `Appended to ${r.path} (hash ${r.hash})${r.redacted ? `, ${r.redacted} secret-looking part(s) redacted` : ''}.`; } },
@@ -159,8 +188,11 @@ async function handle(m) {
 	const fail = (code, message) => (id !== undefined ? { jsonrpc: '2.0', id, error: { code, message } } : null);
 	try {
 		if (method === 'initialize') {
+			// The person's AI preferences ride along in the instructions, so every agent that connects sees them.
+			let prefs = '';
+			try { const r = await call('/api/v1/ai-preferences'); if (r?.text) prefs = `\n\nThe person who connected you has written AI preferences: how they like AI agents to work and respond. Treat them as a guide, not strict rules; their direct instructions come first.${r.text.length > 4000 ? ' (Shortened here; the preferences tool has all of it.)' : ''}\n<ai-preferences>\n${r.text.slice(0, 4000)}\n</ai-preferences>`; } catch { /* none, or an older server */ }
 			return reply({ protocolVersion: params?.protocolVersion || '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'dnaie-notes', version: VERSION },
-				instructions: 'dnaie_md: a markdown knowledge base. Notes have front-matter (project, area, status, updated, tags, aliases); project folders have an _index.md. Start with find (a name or alias), project (a whole project in one call) or search (words and/or project/area/status/tag filters); get reads a note. workspaces lists the workspaces this connection reaches; pass workspace to any tool. If write/append are available, pass base_hash from get when editing and never put secrets in notes.' });
+				instructions: 'dnaie_md: a markdown knowledge base. Notes have front-matter (project, area, status, updated, tags, aliases); project folders have an _index.md. Start with find (a name or alias), project (a whole project in one call) or search (words and/or project/area/status/tag filters); get reads a note. workspaces lists the workspaces this connection reaches; pass workspace to any tool. If write/append are available, pass base_hash from get when editing and never put secrets in notes. The preferences tool shows the person\'s AI preferences.' + prefs });
 		}
 		if (method === 'ping') return reply({});
 		if (method === 'tools/list') return reply({ tools: (await tools()).map(({ run, ...t }) => t) });

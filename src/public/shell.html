@@ -25,7 +25,7 @@
 	<button class="search-trigger" id="switchBtn" aria-label="Search and jump to a note (Ctrl K)"><svg><use href="/static/icons.svg?v={{BUILD}}#search"/></svg><span class="only-wide">Search or jump to…</span><kbd class="only-wide">Ctrl K</kbd></button>
 	<nav class="top-actions" aria-label="Main">
 		<button class="icon-btn" id="cmdBtn" aria-label="Commands (Ctrl P)" title="Commands (Ctrl P)"><svg><use href="/static/icons.svg?v={{BUILD}}#command"/></svg></button>
-		<a class="icon-btn" href="/new" id="newBtn" aria-label="New note" title="New note"><svg><use href="/static/icons.svg?v={{BUILD}}#plus"/></svg></a>
+		<a class="icon-btn new-labelled" href="/new" id="newBtn" aria-label="New note" title="New note (N)"><svg><use href="/static/icons.svg?v={{BUILD}}#plus"/></svg><span class="only-wide">New note</span></a>
 		<a class="icon-btn only-wide" href="/graph" aria-label="Link graph" title="Link graph"><svg><use href="/static/icons.svg?v={{BUILD}}#graph"/></svg></a>
 		<button class="icon-btn" id="themeBtn" aria-label="Switch light or dark" title="Light or dark"><svg><use href="/static/icons.svg?v={{BUILD}}#theme"/></svg></button>
 		<a class="icon-btn" href="/settings" aria-label="Settings" title="Settings"><svg><use href="/static/icons.svg?v={{BUILD}}#settings"/></svg></a>
@@ -37,9 +37,10 @@
 			<button role="tab" aria-selected="true" data-tab="files">Files</button>
 			<button role="tab" aria-selected="false" data-tab="recent">Recent</button>
 			<button role="tab" aria-selected="false" data-tab="tags">Tags</button>
+			<button role="tab" aria-selected="false" data-tab="bookmarks" class="tab-ico" aria-label="Bookmarks" title="Bookmarks"><svg aria-hidden="true"><use href="/static/icons.svg?v={{BUILD}}#star"/></svg></button>
 		</div>
 		<div class="side-body" id="sideBody"><p class="muted pad">Loading…</p></div>
-		<div class="side-foot"><a href="/graph">Graph</a><a href="/settings">Settings</a><a href="/llms.txt">llms.txt</a></div>
+		<div class="side-foot"><a href="/graph">Graph</a><a href="/tasks">Tasks</a><a href="/calendar">Calendar</a><a href="/settings">Settings</a><a href="/trash">Trash</a><a href="/llms.txt">llms.txt</a></div>
 	</aside>
 	<div class="scrim" id="scrim" hidden></div>
 	<main id="main" class="main" tabindex="-1"><div class="loading">Loading…</div></main>

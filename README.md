@@ -15,6 +15,7 @@ nothing to install. This repository is for running dnaie_md yourself.
   people in? Switch on local accounts (passwords stored only in your install, as scrypt hashes) and invite
   them with a link, as editors or readers. Per-note and per-folder visibility, and a `Personal` folder only you can see.
 * **For AI too.** An MCP server for Claude and other agents, scoped API tokens (read, and write only where you allow), a JSON API and `/llms.txt`. See [docs/MCP.md](docs/MCP.md).
+* **Bring your ChatGPT history.** Settings imports a ChatGPT export as private notes: every chat, picture and edited version, checked message by message. See [docs/CHATGPT-IMPORT.md](docs/CHATGPT-IMPORT.md).
 * **Private by design.** Nothing leaves your machine (the update check is optional and off by default; see [PRIVACY.md](PRIVACY.md)).
 * **Take it with you.** Download everything as a zip of plain files from Settings.
 
@@ -53,6 +54,7 @@ Details: [docs/SIGN-IN.md](docs/SIGN-IN.md).
 |---|---|
 | `src/server.mjs` | HTTP server (no framework) |
 | `src/lib/` | settings, sign-in, access rules, index (SQLite FTS5 via `node:sqlite`), markdown, git history, setup, uploads, export, updates |
+| `src/importers/`, `src/import-chats.mjs` | ChatGPT import (used by Settings, and as a command) |
 | `src/public/` | the web app (no build step, no third-party front-end code) |
 | `src/admin.mjs` | command-line admin: API tokens, sessions, reindex |
 | `src/mcp/server.mjs` | MCP server for AI agents (stdio, no dependencies) |

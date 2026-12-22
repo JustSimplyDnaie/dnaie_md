@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const VERSION = '2026.12.17';
+export const VERSION = '2026.12.31';
 export const HOME = os.homedir();
 // NOTES_ROOT is set by app/launcher.mjs (the downloadable layout keeps data next to the app).
 export const ROOT = process.env.NOTES_ROOT || '';
@@ -19,7 +19,7 @@ export const INSTALL = process.env.NOTES_INSTALL || (ROOT ? 'launcher' : 'manage
 
 export const DEFAULTS = {
 	siteName: 'dnaie_md',
-	description: 'Markdown notes for people and AI.',
+	description: 'Notes for you, your AI and your team.',
 	baseUrl: '',
 	listen: { host: '127.0.0.1', port: 8137 },
 	// Who can open it. 'none': no sign-in, one local user (the default; keep it on this computer).
@@ -36,6 +36,9 @@ export const DEFAULTS = {
 	uploads: { maxBytes: 10 * 1024 * 1024, folder: 'Attachments' },
 	// Storage limit for the notes folder (bytes, history included; 0 = none). The hosted service sets it.
 	quotaBytes: 0,
+	// ChatGPT imports (Settings): they don't count towards quotaBytes. maxBytes = their own limit (0 = none);
+	// reserveBytes = free disk space an import must leave.
+	imports: { maxBytes: 0, reserveBytes: 1024 ** 3 },
 	// The account that owns this install (set when setup finishes). It is always an editor.
 	owner: '',
 	access: {
@@ -100,6 +103,7 @@ export function config() {
 		if (process.env.NOTES_LISTEN_HOST) c.listen = { ...c.listen, host: process.env.NOTES_LISTEN_HOST };
 		if (process.env.NOTES_BASE_URL) c.baseUrl = process.env.NOTES_BASE_URL;
 		if (process.env.NOTES_QUOTA_BYTES) c.quotaBytes = Number(process.env.NOTES_QUOTA_BYTES) || 0;
+		if (process.env.NOTES_IMPORT_MAX) c.imports = { maxBytes: Number(process.env.NOTES_IMPORT_MAX) || 0, reserveBytes: Number(process.env.NOTES_IMPORT_RESERVE) || c.imports.reserveBytes };
 		if (!c.baseUrl) c.baseUrl = `http://localhost:${c.listen.port}`;
 		// Installs set up with Retesseo sign-in before 2026.12.8 kept the issuer only as the old default.
 		if (c.oidc.clientId && !c.oidc.issuer) c.oidc = { ...c.oidc, issuer: 'https://retesseo.com' };

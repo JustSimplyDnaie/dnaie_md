@@ -163,7 +163,7 @@ export function mdAttachTargets(body) {
 		const u = m[1];
 		if (/^[a-z][a-z0-9+.-]*:/i.test(u) || u.startsWith('#')) continue;
 		const p = u.split('#')[0];
-		if (/\.(png|jpe?g|gif|webp|avif|mp3|m4a|ogg|oga|wav|flac|webm|mp4|m4v|mov|ogv|pdf)$/i.test(p)) { try { out.push(decodeURIComponent(p)); } catch { out.push(p); } }
+		if (/\.(png|jpe?g|gif|webp|avif|svg|ico|mp3|m4a|ogg|oga|wav|flac|webm|mp4|m4v|mov|ogv|pdf)$/i.test(p)) { try { out.push(decodeURIComponent(p)); } catch { out.push(p); } }
 	}
 	return out;
 }
@@ -583,5 +583,6 @@ export function renderPlain(text) {
 
 export function firstHeading(body) {
 	const m = /^#\s+(.+?)\s*#*\s*$/m.exec(body.replace(/```[\s\S]*?```/g, ''));
-	return m ? m[1].replace(/[*_`]/g, '').trim() : '';
+	// Strip emphasis/code marks, but keep underscores inside words (dnaie_md, snake_case).
+	return m ? m[1].replace(/[*`]/g, '').replace(/(^|[^\p{L}\p{N}_])_+|_+(?=[^\p{L}\p{N}_]|$)/gu, '$1').trim() : '';
 }

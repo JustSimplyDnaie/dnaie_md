@@ -60,7 +60,7 @@ export async function ensureRepo() {
 const authorOf = (who) => `${String(who.name || 'Someone').replace(/[<>\n]/g, '').slice(0, 60) || 'Someone'} <${String(who.uid || 'notes').replace(/[^A-Za-z0-9.#:_-]/g, '').replace(/[#:]/g, '-').slice(0, 60)}@${host()}>`;
 
 /** Commit the given vault paths (added, changed or deleted). */
-export function commit(paths, message, who) {
+export function commit(paths, message, who, { foldWithinMs = 0, foldSubject = '' } = {}) {
 	if (!enabled()) return Promise.resolve(null);
 	return serial(() => withLockRetry(async () => {
 		// A path that is neither on disk nor tracked (e.g. a file deleted before it was ever committed) would make
@@ -71,6 +71,18 @@ export function commit(paths, message, who) {
 		await git(['add', '-A', '--', ...paths]);
 		const st = await git(['status', '--porcelain', '--', ...paths]);
 		if (!st.trim()) return null;
+		// Fold into the last version when it is this person's edit of exactly these paths, recent, with the same message
+		// (autosave while typing), so history has one version per editing session instead of one per pause.
+		if (foldWithinMs > 0 && paths.length === 1) {
+			const last = await git(['log', '-1', '--format=%an <%ae>%x09%at%x09%s', '--name-only'], { allowFail: true });
+			const [head = '', ...files] = last.split('\n').filter((l) => l.trim());
+			const [au, at, subj] = head.split('\t');
+			const count = Number((await git(['rev-list', '--count', 'HEAD'], { allowFail: true })).trim()) || 0;
+			if (count > 1 && au === authorOf(who) && subj === String(foldSubject || message).slice(0, 200) && Date.now() - Number(at) * 1000 < foldWithinMs && files.length === 1 && files[0] === paths[0]) {
+				await git(['commit', '-q', '--amend', '--no-edit', '--author', authorOf(who), '--', ...paths]);
+				return (await git(['rev-parse', 'HEAD'])).trim();
+			}
+		}
 		await git(['commit', '-q', '--author', authorOf(who), '-m', String(message).slice(0, 200), '--', ...paths]);
 		return (await git(['rev-parse', 'HEAD'])).trim();
 	}));
@@ -131,4 +143,28 @@ export async function diff(p, rev) {
 export async function show(p, rev) {
 	if (!REV.test(rev)) throw Object.assign(new Error('bad revision'), { status: 400 });
 	return git(['show', `${rev}:${p}`]);
+}
+
+/** Recently deleted files (Trash): the newest deletion of each path within `days`. Moves are not deletions (-M).
+ *  [{ path, rev (the deleting commit), at, author }] newest first. */
+export async function deleted(days = 30, limit = 400) {
+	if (!enabled()) return [];
+	const out = await git(['log', '-M', '--diff-filter=D', '--name-only', `-n${limit}`, `--since=${Math.max(1, days)}.days.ago`, '--format=%x1e%H%x09%an%x09%at'], { allowFail: true });
+	const seen = new Set(), items = [];
+	for (const rec of out.split('\x1e')) {
+		const lines = rec.split('\n').filter((l) => l.trim());
+		if (!lines.length) continue;
+		const [rev, author, at] = lines[0].split('\t');
+		for (const p of lines.slice(1)) { if (seen.has(p)) continue; seen.add(p); items.push({ path: p, rev, at: Number(at) * 1000, author }); }
+	}
+	return items;
+}
+
+/** A file's bytes as they were just before commit `rev` (for restoring deleted files). */
+export function before(p, rev) {
+	if (!REV.test(rev)) return Promise.reject(Object.assign(new Error('bad revision'), { status: 400 }));
+	return new Promise((resolve, reject) => {
+		execFile('git', ['-C', VAULT, 'show', `${rev}^:${p}`], { encoding: 'buffer', maxBuffer: 64 * 1024 * 1024, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' } },
+			(err, stdout) => (err ? reject(Object.assign(new Error('That version is not in the history'), { status: 404 })) : resolve(stdout)));
+	});
 }

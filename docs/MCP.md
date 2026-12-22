@@ -69,9 +69,16 @@ default for the stdio server). Answers only ever contain what the token may see.
 | `base` | run a view of an Obsidian Bases file (`.base`) as a table |
 | `random` | a random note |
 | `daily` | the daily note for a date (`create: true` makes it from the template, with write access) |
+| `tasks`, `bookmarks` | open tasks across the notes; the person's bookmarks |
+| `preferences` | the person's AI preferences (Settings → AI preferences): how they like agents to work and respond, as a guide |
+| `set_preferences` | add a line to them (or replace them) when the person asks you to remember something (only with a write scope) |
 | `workspaces` | the workspaces this connection reaches |
 | `about` | what this token can read and write |
 | `write` | create or replace a note (only with a write scope; pass `base_hash` from `get` when editing) |
+| `write_many` | create or replace up to 25 notes in one call; each one succeeds or fails by itself (only with a write scope) |
 | `append` | add text to the end of a note, creating it if needed (only with a write scope) |
+
+When an agent connects, the person's AI preferences (up to 4,000 characters) are included in the server's instructions,
+so it sees them without asking. They are a guide, not rules the server enforces; Settings shows who changed them last.
 
 Every write is a normal save: it shows in the note's history with the token's name as the author.

@@ -24,6 +24,21 @@ export function getPrefs(uid) {
 	prefCache.set(uid, p);
 	return p;
 }
+const str = (x, n) => (typeof x === 'string' ? x.slice(0, n) : '');
+const okPath = (x) => typeof x === 'string' && x.length > 0 && x.length <= 400 && !x.split('/').some((s) => s === '..' || s === '.' || s === '') && !x.startsWith('/');
+export function cleanBookmark(b) {
+	if (!b || typeof b !== 'object') return null;
+	const base = { group: str(b.group, 80), title: str(b.title, 120) };
+	if (b.type === 'search') { const q = str(b.q, 300); return q ? { type: 'search', q, ...base } : null; }
+	if (!okPath(b.path)) return null;
+	if (b.type === 'folder') return { type: 'folder', path: b.path, ...base };
+	if (b.type === 'note' || b.type === 'heading') return { type: b.sub ? 'heading' : 'note', path: b.path, sub: str(b.sub, 200), ...base };
+	return null;
+}
+function cleanGraph(g) {
+	const groups = (Array.isArray(g.groups) ? g.groups : []).slice(0, 20).map((x) => ({ q: str(x?.q, 200), color: /^#[0-9a-fA-F]{6}$/.test(x?.color || '') ? x.color : '#18A898' })).filter((x) => x.q);
+	return { search: str(g.search, 200), orphans: g.orphans === true, groups, depth: [1, 2, 3].includes(g.depth) ? g.depth : 1, labels: g.labels === false ? false : true };
+}
 export function setPrefs(uid, p) {
 	const clean = {
 		sectionDefault: SECTION_MODES.includes(p.sectionDefault) ? p.sectionDefault : 'name',
@@ -33,8 +48,16 @@ export function setPrefs(uid, p) {
 		lineBreaks: ['strict', 'soft'].includes(p.lineBreaks) ? p.lineBreaks : undefined,
 		obsidianTypes: p.obsidianTypes === true ? true : undefined,
 		editor: ['live', 'plain'].includes(p.editor) ? p.editor : undefined,
+		gettingStarted: p.gettingStarted === 'hidden' ? 'hidden' : undefined,
 		newNoteTemplate: typeof p.newNoteTemplate === 'string' && p.newNoteTemplate.length <= 200 && !p.newNoteTemplate.split('/').some((x) => x === '..' || x.startsWith('.')) ? p.newNoteTemplate : undefined,
 	};
+	// 2026.12.20: bookmarks and graph settings (per person; checked against access when shown, never trusted).
+	if (Array.isArray(p.bookmarks)) clean.bookmarks = p.bookmarks.map(cleanBookmark).filter(Boolean).slice(0, 500);
+	if (p.graph && typeof p.graph === 'object') clean.graph = cleanGraph(p.graph);
+	// 2026.12.21: AI preferences (per person): how they like AI agents to work and respond. A guide for agents, shown to
+	// MCP clients when they connect. Plain markdown, at most 8000 characters; who/when last changed it is kept beside it.
+	if (typeof p.aiPrefs === 'string' && p.aiPrefs.trim()) clean.aiPrefs = p.aiPrefs.replace(/\r\n?/g, '\n').slice(0, 8000);
+	if (clean.aiPrefs && p.aiPrefsMeta && typeof p.aiPrefsMeta === 'object') clean.aiPrefsMeta = { at: Number(p.aiPrefsMeta.at) || 0, by: str(p.aiPrefsMeta.by, 120) };
 	for (const [k, v] of Object.entries(p.sections || {})) {
 		if (typeof k === 'string' && k.length <= 120 && SECTION_MODES.includes(v)) clean.sections[k] = v;
 	}
@@ -94,6 +117,14 @@ export function hiddenWords(v) {
 	for (const r of v.ruleSets || []) { if (r.def === 'hidden') all = true; for (const [k, m] of Object.entries(r.rules || {})) if (m === 'hidden') out.add(k); }
 	return { all, words: [...out] };
 }
+/** The owner's private folders as a rule set (null when there are none). */
+export function privateFolders() {
+	return (Array.isArray(config().privateFolders) ? config().privateFolders : []).map((f) => String(f).replace(/^\/+|\/+$/g, '')).filter((f) => f && !f.split('/').some((x) => x === '..' || x === '.' || x === '')).slice(0, 50);
+}
+function privateRules() {
+	const f = privateFolders();
+	return f.length ? { rules: Object.fromEntries(f.map((x) => [x, 'hidden'])), def: 'write' } : null;
+}
 /** People added to this workspace with their folder rules: uid -> { name, role, rules, def }. */
 export function memberRow(uid) {
 	if (!uid) return null;
@@ -115,7 +146,11 @@ export function personViewer(uid, roles = [], name = '') {
 	const editor = owner || m === 'editor' || inList(a.editors, uid, roles);
 	const team = editor || m === 'team' || inList(a.team, uid, roles);
 	const r = owner ? null : memberRules(row);
-	return { kind: 'person', uid, roles, name, owner, editor, team, allowed: editor || team, ruleSets: r ? [r] : [] };
+	const ruleSets = r ? [r] : [];
+	// 2026.12.22: the owner's private folders ("Only me") are hidden from everyone else, whatever their own rules say.
+	const pf = owner ? null : privateRules();
+	if (pf && (editor || team)) ruleSets.push(pf);
+	return { kind: 'person', uid, roles, name, owner, editor, team, allowed: editor || team, ruleSets };
 }
 export const anonViewer = () => ({ kind: 'anon', uid: '', editor: false, team: false, allowed: false });
 export const localViewer = () => ({ kind: 'local', uid: config().owner, owner: true, editor: true, team: true, allowed: true });
