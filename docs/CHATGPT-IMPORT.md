@@ -19,6 +19,12 @@ export before anything is saved. No AI is used for this.
 imports per workspace. On your own install there is no limit unless you set one in `data/config.json`:
 `"imports": { "maxBytes": 0, "reserveBytes": 1073741824 }` (`reserveBytes` is the free disk space an import must leave).
 
+## Browse them like a chat app
+
+**Chats** (at the foot of the sidebar, or `/chats`) lists every chat by date with search and a topic filter, and shows each one as a
+conversation. The small arrows switch between edited or regenerated versions. Topics are the folders the chats are in; chats in a
+folder called `Private` only show when you choose Private chats. It is read-only: the notes stay as they are.
+
 ## Sort them with AI (optional)
 
 Every import includes a note, **Sort with AI**: a guide your own AI agent can follow to group the chats, read the ones you

@@ -290,6 +290,7 @@ const routes = [
 	[/^\/today$/, () => viewDaily('')],
 	[/^\/daily\/(\d{4}-\d{2}-\d{2})$/, (m) => viewDaily(m[1])],
 	[/^\/clip$/, () => viewClip()],
+	[/^\/chats(?:\/([\w-]+))?$/, async (m) => { const x = await import('/static/chats.js?v=' + BUILD); await x.viewChats(m[1] || '', { api, esc, icon, main, navigate, toast, store, enc, drawer, narrow, me }); }],
 	[/^\/tasks$/, viewTasks],
 	[/^\/calendar$/, viewCalendar],
 	[/^\/trash$/, viewTrash],
@@ -306,6 +307,8 @@ async function navigate(url, { replace = false } = {}) {
 async function render() {
 	hoverHide();
 	const path = location.pathname;
+	document.body.classList.toggle('chats', /^\/chats(\/|$)/.test(path));
+	const cl = $('#chatsLink'); if (cl) { const on = document.body.classList.contains('chats'); cl.textContent = on ? 'All notes' : 'Chats'; cl.href = on ? '/' : '/chats'; }
 	current = { path: '' };
 	editorApi = null;
 	stopGraphs();
@@ -315,7 +318,7 @@ async function render() {
 		if (m) {
 			main.innerHTML = '<div class="loading">Loading…</div>';
 			try { await fn(m); } catch (e) { if (e.message !== 'Signed out') main.innerHTML = `<h1 class="page-title">${e.status === 404 ? 'Not found' : 'Something went wrong'}</h1><p class="muted">${esc(e.status === 404 ? 'There is no note here, or it is not shared with you.' : e.message)}</p><p><a class="btn" href="/">Home</a></p>`; }
-			if (!location.hash) window.scrollTo(0, 0); else document.getElementById(decodeURIComponent(location.hash.slice(1)))?.scrollIntoView();
+			if (path.startsWith('/chats/')) { /* the chat places itself */ } else if (!location.hash) window.scrollTo(0, 0); else document.getElementById(decodeURIComponent(location.hash.slice(1)))?.scrollIntoView();
 			markActive();
 			return;
 		}
@@ -1602,7 +1605,7 @@ async function chatImport(known) {
 		if (j?.stage === 'error') html += `<p class="err" role="alert">${esc(j.error)}</p>${j.retry ? '<div class="row"><button class="btn primary" id="ciRetry">Try again</button></div>' : ''}`;
 		if (r) html += `<div class="ci-done" role="status"><p><strong>Done.</strong> ${n(r.chats, 'chat', 'chats')} and ${n(r.messages, 'message', 'messages')}, every one checked against the export.</p>
 			<p class="help">${[r.added && n(r.added, 'new chat', 'new chats'), r.updated && `${r.updated} updated`, r.same && `${r.same} already here`, r.kept && `${r.kept} left as they are because they were changed here`].filter(Boolean).join(', ')}.${r.missing ? ` ChatGPT left ${n(r.missing, 'file', 'files')} out of the export; they are listed in Chats.` : ''}</p>
-			<div class="row"><a class="btn primary" href="/n/${enc(r.folder + '/Chats.md')}">Open your chats</a> <a class="btn" href="/n/${enc(r.folder + '/Sort with AI.md')}">${icon('sparkle')} Sort them with AI</a></div></div><h3 class="sub-h">Import a newer export</h3>`;
+			<div class="row"><a class="btn primary" href="/chats">Open your chats</a> <a class="btn" href="/n/${enc(r.folder + '/Chats.md')}">List as a note</a> <a class="btn" href="/n/${enc(r.folder + '/Sort with AI.md')}">${icon('sparkle')} Sort them with AI</a></div></div><h3 class="sub-h">Import a newer export</h3>`;
 		html += pick('Import');
 	}
 	box.innerHTML = html; const i = $('.meter i', box); if (i) i.style.width = pct + '%';
@@ -1872,6 +1875,7 @@ const COMMANDS = [
 	{ id: 'trash', name: 'Trash (recently deleted)', run: () => navigate('/trash') },
 	{ id: 'theme', name: 'Switch light or dark', run: () => $('#themeBtn').click() },
 	{ id: 'settings', name: 'Settings', run: () => navigate('/settings') },
+	{ id: 'chats', name: 'Chats (imported from ChatGPT)', when: () => !!me?.chats, run: () => navigate('/chats') },
 	{ id: 'hotkeys', name: 'Keyboard shortcuts', keys: '?', run: () => showHotkeys() },
 ];
 function headingCommands() {
@@ -2072,6 +2076,7 @@ function usernameHint(h) {
 // ---- Start ----
 (async function start() {
 	try { me = await api('/api/v1/me'); } catch (e) { if (e.message !== 'Signed out') main.innerHTML = `<p class="err">${esc(e.message)}</p>`; return; }
+	if ($('#chatsLink')) $('#chatsLink').hidden = !me.chats;
 	if (!me.editor) $('#newBtn')?.remove();
 	if (me.exposed) {
 		const b = document.createElement('div'); b.className = 'warn-banner'; b.setAttribute('role', 'alert');

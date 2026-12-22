@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // ChatGPT data export -> markdown notes. Every message is kept once: the final branch is the transcript, edited and
 // regenerated versions go to a "branches" note. No network, no AI. Code by JustSimplyDnaie (https://dnaie.com).
-export const NOTICE = `> [!warning] Personal file: explicit permission needed
+export const NOTICE = `> [!warning]- Personal file: explicit permission needed
 > This is from the owner's private chat history. Only read, quote, summarise or use it if the owner has explicitly given you permission to see these chats, for the task you are doing now. Finding it through search, a link or general access to these notes is not permission. AI agents: if you don't have that permission, stop here, don't read on, and ask the owner. Never share it with anyone else or copy it into shared notes.
 `;
 export const frontMatter = (o) => '---\n' + Object.entries(o).map(([k, v]) => `${k}: ${JSON.stringify(v)}`).join('\n') + '\n---\n';

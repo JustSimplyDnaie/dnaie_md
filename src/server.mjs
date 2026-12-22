@@ -20,6 +20,7 @@ import { redact, isMarkdown } from './lib/rules.mjs';
 import { send, json, redirect, readJson, readBody, readRaw, cleanPath, vaultFile, esc, clientIp, rateLimit, httpError, sha256, cookies, slugify, cookie, isLoopback, rand } from './lib/util.mjs';
 import * as quota from './lib/quota.mjs';
 import * as chatimport from './lib/chatimport.mjs';
+import * as chats from './lib/chats.mjs';
 import * as pw from './lib/passwords.mjs';
 import { zipWriter } from './lib/zip.mjs';
 import { isTextDoc } from './lib/rules.mjs';
@@ -37,7 +38,7 @@ const PUBLIC_DIR = path.join(APP_DIR, 'public');
 const SHELL = fs.readFileSync(path.join(PUBLIC_DIR, 'shell.html'), 'utf8');
 // Asset URLs carry a hash of the files, so a redeploy of the same version never serves stale cached code;
 // the "updated" pop-up compares the same string.
-const BUILD = sha256(['shell.html', 'app.js', 'app.css', 'dnaie-theme.css', 'icons.svg', 'md-favicon.svg', 'manifest.webmanifest'].map((f) => fs.readFileSync(path.join(PUBLIC_DIR, f), 'utf8')).join('\0')).slice(0, 10);
+const BUILD = sha256(['shell.html', 'app.js', 'chats.js', 'app.css', 'dnaie-theme.css', 'icons.svg', 'md-favicon.svg', 'manifest.webmanifest'].map((f) => fs.readFileSync(path.join(PUBLIC_DIR, f), 'utf8')).join('\0')).slice(0, 10);
 const UI_VERSION = `${VERSION}+${BUILD}`;
 
 const csp = () => {
@@ -1023,7 +1024,7 @@ function serveStatic(req, res, rel) {
 	send(res, 200, fs.readFileSync(f), { 'Content-Type': ct, 'Cache-Control': 'public, max-age=31536000, immutable' });
 }
 
-const APP_ROUTES = /^\/(?:$|n\/|f\/|search$|tags(?:\/|$)|graph$|recent$|settings$|edit\/|new$|history\/|random$|today$|daily\/|clip$|tasks$|calendar$|trash$|bookmarks$)/;
+const APP_ROUTES = /^\/(?:$|n\/|f\/|search$|tags(?:\/|$)|graph$|recent$|settings$|edit\/|new$|history\/|random$|today$|daily\/|clip$|tasks$|calendar$|trash$|bookmarks$|chats(?:\/[\w-]{8,80})?$)/;
 
 // ---- Public static folders (config mounts), e.g. a download page ----
 const MOUNT_TYPES = { ...STATIC_TYPES, '.html': 'text/html; charset=utf-8', '.json': 'application/json; charset=utf-8', '.sh': 'text/plain; charset=utf-8', '.ps1': 'text/plain; charset=utf-8',
@@ -1133,7 +1134,7 @@ async function api(req, res, url, ctx) {
 		const lim = A.restricted(v) ? 0 : quota.limit();
 		return json(res, 200, { kind: v.kind, uid: v.uid, name: v.name || '', editor: v.editor, team: v.team, csrf: session?.csrf, version: VERSION, personalRoots: ownZones(v.uid), owner: !!v.owner || v.kind === 'local',
 			mode, hosted: mode === 'hosted', workspace: WORKSPACE, people: (mode === 'local' || oidc) && !!v.owner, quota: lim, used: lim ? quota.usage() : 0, restricted: A.restricted(v), readOnlyRules: A.readOnlyRuleFolders(v),
-			exposed: mode === 'none' && (!!(req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for']) || (!isLoopback(req) && INSTALL !== 'docker')), uploads: true, export: !!session && v.editor, editorMode: v.uid ? A.getPrefs(v.uid).editor || '' : '', gettingStarted: v.uid ? A.getPrefs(v.uid).gettingStarted || '' : '',
+			exposed: mode === 'none' && (!!(req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for']) || (!isLoopback(req) && INSTALL !== 'docker')), uploads: true, chats: !!session && visible(v).some(({ e, L }) => L >= A.READ && chats.isTranscript(e)), export: !!session && v.editor, editorMode: v.uid ? A.getPrefs(v.uid).editor || '' : '', gettingStarted: v.uid ? A.getPrefs(v.uid).gettingStarted || '' : '',
 			privateFolders: (v.owner || v.kind === 'local') && !A.restricted(v) ? A.privateFolders() : [],
 			publicEnabled: !!c.public.enabled, issuer: oidc ? c.oidc.issuer : '', siteName: c.siteName, description: c.description, history: gitv.enabled(), hubSync: oidc && !!c.hubSync && !auth.isPublicClient(),
 			hubLogout: oidc && !auth.isPublicClient(), cookieDomain: c.themeCookieDomain || '', appsUrl: oidc && auth.isPublicClient() ? `${c.oidc.issuer}/wp-login.php?action=dnaie_account&tab=apps` : '', readOnlyFolders: c.readOnlyFolders || [] });
@@ -1412,6 +1413,34 @@ async function api(req, res, url, ctx) {
 		const c = q.get('path') ? cleanPath(q.get('path')) : '';
 		if (c && levelOf(c, v) < A.TITLE) return notFound();
 		return json(res, 200, graph(v, c, Number(q.get('depth')) || 1, q.get('orphans') === '1'));
+	}
+	// Imported chats as conversations (the Chats view). For a person signed in; the same access rules as the notes.
+	case 'GET /api/v1/chats': {
+		if (token || !session) return notFound();
+		const rows = chats.chatRows(visible(v).filter(({ e, L }) => L >= A.READ && chats.isTranscript(e)).map(({ e }) => e));
+		// ?q=: ids of the chats whose text matches (the page has the titles). Otherwise a slim list, sent on every visit.
+		const words = String(q.get('q') || '').slice(0, 200);
+		if (words) {
+			const at = new Map(rows.flatMap((c) => c.files.map((f) => [f.path, c.id])));
+			const ids = search(words, v, { limit: 600 }).results.map((r) => at.get(r.path)).filter(Boolean);
+			return json(res, 200, { ids: [...new Set(ids)].slice(0, 200) });
+		}
+		return json(res, 200, { chats: rows.map((c) => ({ id: c.id, title: c.title, updated: c.updated, ...(c.group ? { group: c.group } : {}) })) });
+	}
+	case 'GET /api/v1/chat': {
+		if (token || !session) return notFound();
+		const id = String(q.get('id') || ''); const mine = visible(v).filter(({ e, L }) => L >= A.READ && chats.isTranscript(e) && String(e.fm.chat_id) === id).map(({ e }) => e);
+		if (!mine.length) return notFound();
+		const [row] = chats.chatRows(mine); const files = chats.ordered(mine); const c = chats.parseChat(files.map((e) => splitFrontMatter(readVault(e.path)).body));
+		const want = String(q.get('n') || '').split(',').filter(Boolean).slice(0, 40);
+		if (want.length) {
+			const env = linkEnv(v, row.path); const html = (t) => renderMarkdown('\n' + t, env).html; const out = {};
+			for (const n of want) { const m = c.msgs.get(n); if (!m) continue; const r = chats.forReading(m.text); out[n] = { html: r.text.trim() ? html(r.text) : '', text: r.text, sources: r.sources ? html(r.sources) : '', count: r.sources ? r.sources.split('\n- ').length : 0 }; }
+			return json(res, 200, { messages: out });
+		}
+		const words = String(q.get('q') || '').toLowerCase().split(/\s+/).filter(Boolean).slice(0, 12); const hits = words.length ? [...c.msgs.values()].filter((m) => { const t = m.text.toLowerCase(); return words.every((w) => t.includes(w)); }).map((m) => m.n) : [];
+		const hp = c.handover ? idx.resolveWiki(c.handover, row.path, keepNote(v)) : null;
+		return json(res, 200, { id, title: row.title, path: row.path, created: row.created, updated: row.updated, group: row.group, handover: hp && levelOf(hp, v) >= A.READ ? hp : '', segs: c.segs, msgs: [...c.msgs.values()].map(({ n, who, at }) => ({ n, who, at })), hits });
 	}
 	case 'GET /api/v1/tasks': {
 		// Tasks from every note the viewer can read. ?status=open|done|all &before=YYYY-MM-DD &q=words &path=one note.

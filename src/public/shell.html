@@ -39,8 +39,9 @@
 			<button role="tab" aria-selected="false" data-tab="tags">Tags</button>
 			<button role="tab" aria-selected="false" data-tab="bookmarks" class="tab-ico" aria-label="Bookmarks" title="Bookmarks"><svg aria-hidden="true"><use href="/static/icons.svg?v={{BUILD}}#star"/></svg></button>
 		</div>
+		<div id="chatSide" class="chat-side"></div>
 		<div class="side-body" id="sideBody"><p class="muted pad">Loading…</p></div>
-		<div class="side-foot"><a href="/graph">Graph</a><a href="/tasks">Tasks</a><a href="/calendar">Calendar</a><a href="/settings">Settings</a><a href="/trash">Trash</a><a href="/llms.txt">llms.txt</a></div>
+		<div class="side-foot"><a href="/chats" id="chatsLink" hidden>Chats</a><a href="/graph">Graph</a><a href="/tasks">Tasks</a><a href="/calendar">Calendar</a><a href="/settings">Settings</a><a href="/trash">Trash</a><a href="/llms.txt">llms.txt</a></div>
 	</aside>
 	<div class="scrim" id="scrim" hidden></div>
 	<main id="main" class="main" tabindex="-1"><div class="loading">Loading…</div></main>
