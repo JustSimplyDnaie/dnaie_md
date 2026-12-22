@@ -1455,7 +1455,8 @@ async function api(req, res, url, ctx) {
 			const ids = search(words, v, { limit: 600 }).results.map((r) => at.get(r.path)).filter(Boolean);
 			return json(res, 200, { ids: [...new Set(ids)].slice(0, 200) });
 		}
-		return json(res, 200, { chats: rows.map((c) => ({ id: c.id, title: c.title, updated: c.updated, ...(c.group ? { group: c.group } : {}) })) });
+		const names = new Set(rows.map((c) => c.title));
+		return json(res, 200, { chats: rows.map((c) => ({ id: c.id, title: chats.showTitle(c.title, names), updated: c.updated, ...(c.group ? { group: c.group } : {}) })) });
 	}
 	// Chats to take elsewhere: { ids, n? (one chat: the messages of the version shown), format: json | md }.
 	case 'POST /api/v1/chats/export': {
@@ -1489,7 +1490,8 @@ async function api(req, res, url, ctx) {
 		const opened = q.get('path') ? files.find((e) => e.path === q.get('path')) : null; let start = '';
 		if (opened && opened !== files[0]) start = chats.parseChat([splitFrontMatter(readVault(opened.path)).body]).msgs.keys().next().value || '';
 		const hp = c.handover ? idx.resolveWiki(c.handover, row.path, keepNote(v)) : null;
-		return json(res, 200, { id, title: row.title, path: row.path, created: row.created, updated: row.updated, group: row.group, handover: hp && levelOf(hp, v) >= A.READ ? hp : '', paths: files.map((f) => f.path), start, segs: c.segs, msgs: [...c.msgs.values()].map(({ n, who, at }) => ({ n, who, at })), hits });
+		const names = new Set(visible(v).filter(({ e, L }) => L >= A.READ && chats.isTranscript(e)).map(({ e }) => String(e.fm.title || '')));
+		return json(res, 200, { id, title: chats.showTitle(row.title, names), path: row.path, created: row.created, updated: row.updated, group: row.group, handover: hp && levelOf(hp, v) >= A.READ ? hp : '', paths: files.map((f) => f.path), start, segs: c.segs, msgs: [...c.msgs.values()].map(({ n, who, at }) => ({ n, who, at })), hits });
 	}
 	case 'GET /api/v1/tasks': {
 		// Tasks from every note the viewer can read. ?status=open|done|all &before=YYYY-MM-DD &q=words &path=one note.

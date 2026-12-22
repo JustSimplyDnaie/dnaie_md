@@ -64,7 +64,9 @@ function rows() {
 	const q = $('#csQ').value.trim(); let g = X.store.get('chatGroup', ''); if (g && !list.some((c) => c.group === g)) g = '';
 	// Private chats only show when they are asked for.
 	const pool = list.filter((c) => (g ? c.group === g : c.group !== PRIVATE)); const w = norm(q).split(/\s+/).filter(Boolean);
-	const link = (c, s = '') => sel ? `<label class="cs-i cs-c" title="${X.esc(c.title)}"><input type="checkbox" data-s="${c.id}"${sel.has(c.id) ? ' checked' : ''}><span>${X.esc(c.title)}</span></label>` : `<a class="cs-i" data-id="${c.id}" href="/chats/${c.id}${s}"${c.id === open ? ' aria-current="page"' : ''} title="${X.esc(c.title)}">${X.esc(c.title)}</a>`; let html = '';
+	// Chats with the same name show their date, so they can be told apart.
+	const same = new Map(); for (const c of list) same.set(c.title, (same.get(c.title) || 0) + 1); const when = (c) => (same.get(c.title) > 1 ? `<small>${X.esc(nice(c.updated))}</small>` : '');
+	const link = (c, s = '') => sel ? `<label class="cs-i cs-c" title="${X.esc(c.title)}"><input type="checkbox" data-s="${c.id}"${sel.has(c.id) ? ' checked' : ''}><span>${X.esc(c.title)}${when(c)}</span></label>` : `<a class="cs-i" data-id="${c.id}" href="/chats/${c.id}${s}"${c.id === open ? ' aria-current="page"' : ''} title="${X.esc(c.title)}">${X.esc(c.title)}${when(c)}</a>`; let html = '';
 	if (w.length) {
 		const t = pool.filter((c) => w.every((x) => norm(c.title).includes(x))), seen = new Set(t.map((c) => c.id)), m = deep.q === q && deep.ids ? pool.filter((c) => deep.ids.has(c.id) && !seen.has(c.id)) : []; const s = '?q=' + encodeURIComponent(q);
 		html = (t.length ? `<h2>Titles</h2>${t.slice(0, 200).map((c) => link(c)).join('')}` : '') + (m.length ? `<h2>In messages</h2>${m.map((c) => link(c, s)).join('')}` : '') || `<p class="muted pad">${q.length > 2 && deep.q !== q ? 'Searching…' : 'No chats found.'}</p>`;

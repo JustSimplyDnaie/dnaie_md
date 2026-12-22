@@ -15,6 +15,8 @@ export function chatRows(entries) {
 	}
 	return [...by.values()].sort((a, b) => (a.updated < b.updated ? 1 : a.updated > b.updated ? -1 : 0));
 }
+/** ChatGPT adds " (1)" when two chats share a name: left out where the plain name exists too. titles: Set of all names. */
+export const showTitle = (title, titles) => { const m = /^(.+) \(\d{1,2}\)$/.exec(title); return m && titles.has(m[1]) ? m[1] : title; };
 /** A chat's notes in reading order: the parts, then the edited and regenerated versions. */
 export function ordered(files) {
 	const n = (e) => (Number.isInteger(e.fm.part) ? e.fm.part : 1e6 + (Number(/branches (\d+)\.md$/.exec(e.path)?.[1]) || 1));
