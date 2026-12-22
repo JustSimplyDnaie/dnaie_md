@@ -1,6 +1,6 @@
 {
   "name": "dnaie-notes",
-  "version": "2026.12.34",
+  "version": "2026.12.36",
   "private": true,
   "description": "dnaie_md: notes for you, your AI and your team. Markdown notes in the browser with MCP for AI agents. Code by JustSimplyDnaie (https://dnaie.com).",
   "type": "module",

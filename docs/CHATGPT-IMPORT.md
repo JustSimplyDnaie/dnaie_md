@@ -25,6 +25,18 @@ imports per workspace. On your own install there is no limit unless you set one 
 conversation. The small arrows switch between edited or regenerated versions. Topics are the folders the chats are in; chats in a
 folder called `Private` only show when you choose Private chats. It is read-only: the notes stay as they are.
 
+**Continue** takes a chat elsewhere, in the version you are looking at. **Select** in the list does the same for several chats.
+
+- **dnAI-e** (hosted service): opens dnAI-e in a new tab, which asks before it saves the chat to your account there.
+- **Another AI:** copies the chat with a short introduction, ready to paste into Claude, ChatGPT, Gemini or any other. For a long
+  chat you can copy only the most recent part.
+- **An AI connected over MCP:** copies a request that names the notes and gives permission to read just those.
+- **Download:** Markdown (a zip for several chats) or JSON: `{"chats": [{"title", "updated", "messages": [{"role", "content"}]}]}`.
+
+Pictures and ChatGPT's thinking are left out. What you send is then handled by the AI service you chose.
+
+**The map** leaves imported chats out. Tick "Imported chats" in its filters to see one dot per topic.
+
 ## Sort them with AI (optional)
 
 Every import includes a note, **Sort with AI**: a guide your own AI agent can follow to group the chats, read the ones you

@@ -290,7 +290,7 @@ const routes = [
 	[/^\/today$/, () => viewDaily('')],
 	[/^\/daily\/(\d{4}-\d{2}-\d{2})$/, (m) => viewDaily(m[1])],
 	[/^\/clip$/, () => viewClip()],
-	[/^\/chats(?:\/([\w-]+))?$/, async (m) => { const x = await import('/static/chats.js?v=' + BUILD); await x.viewChats(m[1] || '', { api, esc, icon, main, navigate, toast, store, enc, drawer, narrow, me }); }],
+	[/^\/chats(?:\/([\w-]+))?$/, async (m) => { const x = await import('/static/chats.js?v=' + BUILD); await x.viewChats(m[1] || '', { api, esc, icon, main, navigate, toast, store, enc, drawer, narrow, me, openModal }); }],
 	[/^\/tasks$/, viewTasks],
 	[/^\/calendar$/, viewCalendar],
 	[/^\/trash$/, viewTrash],
@@ -773,7 +773,7 @@ function forceGraph(canvas, data, { center = '', mini = false, onGroups } = {}) 
 	links.forEach((l) => { l.s.deg++; l.t.deg++; });
 	const c = byId.get(center); if (c) { c.x = 0; c.y = 0; }
 	let alpha = 1, raf = 0, scale = mini ? 1 : 0.9, ox = 0, oy = 0, hover = null, drag = null, pan = null, stopped = false;
-	let W = 0, H = 0, dpr = 1;
+	let W = 0, H = 0, dpr = 1, touched = !!center;
 	const css = () => getComputedStyle(document.documentElement);
 	let colText, colLine, colDim;
 	const readColors = () => { const s = css(); colText = s.getPropertyValue('--text').trim(); colLine = s.getPropertyValue('--line-2').trim(); colDim = s.getPropertyValue('--dim').trim(); };
@@ -814,6 +814,12 @@ function forceGraph(canvas, data, { center = '', mini = false, onGroups } = {}) 
 			for (const n of nodes) { mx = Math.max(mx, Math.abs(n.x + ox)); my = Math.max(my, Math.abs(n.y + oy)); }
 			scale = Math.max(0.2, Math.min(1.2, (W / 2 - 60) / mx, (H / 2 - 30) / my));
 		}
+		// The whole map fits the window until the person moves or zooms it.
+		if (!mini && !touched && nodes.length > 1 && W && H) {
+			let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+			for (const n of nodes) { x0 = Math.min(x0, n.x); x1 = Math.max(x1, n.x); y0 = Math.min(y0, n.y); y1 = Math.max(y1, n.y); }
+			scale = Math.max(0.15, Math.min(1.4, (W - 90) / (x1 - x0 || 1), (H - 70) / (y1 - y0 || 1))); ox = -(x0 + x1) / 2; oy = -(y0 + y1) / 2;
+		}
 		ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 		ctx.clearRect(0, 0, W, H);
 		ctx.lineWidth = 1; ctx.strokeStyle = colLine; ctx.globalAlpha = 0.7;
@@ -823,10 +829,10 @@ function forceGraph(canvas, data, { center = '', mini = false, onGroups } = {}) 
 		for (const n of nodes) {
 			const [x, y] = toScreen(n);
 			if (x < -20 || y < -20 || x > W + 20 || y > H + 20) continue;
-			const r = (n.id === center ? 7 : 3 + Math.min(6, Math.sqrt(n.deg) * 1.4)) * Math.max(0.7, Math.min(1.6, scale));
+			const r = (n.id === center ? 7 : n.big ? 11 : n.size ? 4 + Math.min(9, Math.sqrt(n.size) * .7) : 3 + Math.min(6, Math.sqrt(n.deg) * 1.4)) * Math.max(0.7, Math.min(1.6, scale));
 			ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fillStyle = n.color; ctx.fill();
 			if (n === hover || n.id === center) { ctx.lineWidth = 2; ctx.strokeStyle = colText; ctx.stroke(); }
-			const label = mini || n === hover || n.id === center || scale > 1.6 || (n.deg > 6 && scale > 0.6);
+			const label = mini || n.big || (n.size && scale > .55) || n === hover || n.id === center || scale > 1.6 || (n.deg > 6 && scale > 0.6) || (n.deg > 14 && scale > 0.25);
 			if (label) {
 				ctx.font = `${n === hover ? 600 : 400} ${mini ? 11 : 12}px Recursive, system-ui, sans-serif`;
 				ctx.fillStyle = n === hover || n.id === center ? colText : colDim;
@@ -846,7 +852,7 @@ function forceGraph(canvas, data, { center = '', mini = false, onGroups } = {}) 
 	};
 	let moved = 0;
 	canvas.addEventListener('pointerdown', (ev) => {
-		canvas.setPointerCapture(ev.pointerId); moved = 0;
+		canvas.setPointerCapture(ev.pointerId); moved = 0; touched = true;
 		const n = pick(ev);
 		if (n) drag = { node: n }; else pan = { x: ev.clientX, y: ev.clientY, ox, oy };
 	});
@@ -857,16 +863,16 @@ function forceGraph(canvas, data, { center = '', mini = false, onGroups } = {}) 
 	});
 	canvas.addEventListener('pointerup', (ev) => {
 		const n = drag?.node; drag = null; pan = null;
-		if (n && moved < 4) navigate(noteUrl(n.id));
+		if (n && moved < 4) navigate(n.url || noteUrl(n.id));
 	});
-	if (!mini) canvas.addEventListener('wheel', (ev) => { ev.preventDefault(); scale = Math.max(0.15, Math.min(5, scale * (ev.deltaY < 0 ? 1.12 : 0.89))); }, { passive: false });
+	if (!mini) canvas.addEventListener('wheel', (ev) => { ev.preventDefault(); touched = true; scale = Math.max(0.15, Math.min(5, scale * (ev.deltaY < 0 ? 1.12 : 0.89))); }, { passive: false });
 	const ro = new ResizeObserver(resize); ro.observe(canvas);
 	const onTheme = () => readColors();
 	window.addEventListener('themechange', onTheme);
 	const mq = matchMedia('(prefers-color-scheme: dark)'); mq.addEventListener('change', onTheme);
 	resize(); loop();
 	for (let i = 0; i < (mini ? 120 : 60); i++) tick();
-	const g = { stop() { stopped = true; cancelAnimationFrame(raf); ro.disconnect(); window.removeEventListener('themechange', onTheme); mq.removeEventListener('change', onTheme); }, zoom(f) { scale = Math.max(0.15, Math.min(5, scale * f)); } };
+	const g = { stop() { stopped = true; cancelAnimationFrame(raf); ro.disconnect(); window.removeEventListener('themechange', onTheme); mq.removeEventListener('change', onTheme); }, zoom(f) { touched = true; scale = Math.max(0.15, Math.min(5, scale * f)); } };
 	graphs.push(g);
 	return g;
 }
@@ -895,18 +901,19 @@ async function viewGraph() {
 			<div class="gd-head"><strong>Filters</strong><button class="icon-btn" id="gClose" aria-label="Close filters">${icon('close')}</button></div>
 			<label class="gd-row">Show notes matching<input type="search" id="gSearch" value="${esc(gp.search)}" placeholder="words, tag:#x, path:Folder, -word" autocomplete="off"></label>
 			<label class="gd-check"><input type="checkbox" id="gOrph"${gp.orphans ? ' checked' : ''}${center ? ' disabled' : ''}> Notes without links (orphans)</label>
+			${center ? '' : `<label class="gd-check" id="gChatsRow" hidden><input type="checkbox" id="gChats"${gp.chats ? ' checked' : ''}> Imported chats, one dot per topic</label>`}
 			<strong class="gd-sub">Groups</strong><p class="help">The first matching group colours a note.</p>
 			<ul class="gd-groups" id="gGroups"></ul>
 			<p class="row"><button class="btn small" id="gAdd">${icon('plus')} Add a group</button> <button class="btn small" id="gReset">Reset</button></p>
 		</aside></div>
 		<p class="row"><button class="btn small" id="zin">Zoom in</button> <button class="btn small" id="zout">Zoom out</button> <span class="muted">Drag to move, scroll or use the buttons to zoom, tap a dot to open it.</span></p>`;
 	let data = null, g = null, saveT = 0;
-	const load = async () => { data = await api('/api/v1/graph?' + (center ? `path=${encodeURIComponent(center)}&depth=${Number($('#gDepth')?.value || depth)}` : gp.orphans ? 'orphans=1' : '')); };
+	const load = async () => { data = await api('/api/v1/graph?' + (center ? `path=${encodeURIComponent(center)}&depth=${Number($('#gDepth')?.value || depth)}` : (gp.orphans ? 'orphans=1&' : '') + (gp.chats ? 'chats=1' : ''))); if ($('#gChatsRow')) $('#gChatsRow').hidden = !data.hidden; };
 	const draw = () => {
 		g?.stop(); graphs = graphs.filter((x) => x !== g);
 		const keep = new Set(data.nodes.filter((n) => n.id === center || graphMatch(n, gp.search)).map((n) => n.id));
 		const linked = new Set(); for (const l of data.links) if (keep.has(l.s) && keep.has(l.t)) { linked.add(l.s); linked.add(l.t); }
-		const nodes = data.nodes.filter((n) => keep.has(n.id) && (gp.orphans || center || linked.has(n.id))).map((n) => { const grp = gp.groups.find((x) => x.q && graphMatch(n, x.q)); return grp ? { ...n, color: grp.color } : n; });
+		const nodes = data.nodes.filter((n) => keep.has(n.id) && (gp.orphans || center || n.url || linked.has(n.id))).map((n) => { const grp = gp.groups.find((x) => x.q && graphMatch(n, x.q)); return grp ? { ...n, color: grp.color } : n; });
 		const ids = new Set(nodes.map((n) => n.id));
 		const sub = { nodes, links: data.links.filter((l) => ids.has(l.s) && ids.has(l.t)) };
 		g = forceGraph($('#bigGraph'), sub, { center, onGroups: (gs) => {
@@ -927,9 +934,10 @@ async function viewGraph() {
 	$('#gClose').addEventListener('click', () => openDrawer(false));
 	$('#gSearch').addEventListener('input', () => { gp.search = $('#gSearch').value; draw(); save(); });
 	$('#gOrph').addEventListener('change', async () => { gp.orphans = $('#gOrph').checked; await load(); draw(); save(); });
+	$('#gChats')?.addEventListener('change', async () => { gp.chats = $('#gChats').checked; await load(); draw(); save(); });
 	$('#gDepth')?.addEventListener('change', async () => { gp.depth = Number($('#gDepth').value); history.replaceState({}, '', `/graph?path=${encodeURIComponent(center)}&depth=${gp.depth}`); await load(); draw(); save(); });
 	$('#gAdd').addEventListener('click', () => { gp.groups.push({ q: '', color: PALETTE[gp.groups.length % PALETTE.length] }); groupsUi(); $(`[data-gq="${gp.groups.length - 1}"]`)?.focus(); });
-	$('#gReset').addEventListener('click', async () => { gp = { search: '', orphans: false, groups: [], depth: 1 }; $('#gSearch').value = ''; $('#gOrph').checked = false; groupsUi(); await load(); draw(); save(); });
+	$('#gReset').addEventListener('click', async () => { gp = { search: '', orphans: false, groups: [], depth: 1 }; $('#gSearch').value = ''; $('#gOrph').checked = false; if ($('#gChats')) $('#gChats').checked = false; groupsUi(); await load(); draw(); save(); });
 	$('#gGroups').addEventListener('input', (e) => {
 		const t = e.target;
 		if (t.dataset.gq !== undefined) gp.groups[+t.dataset.gq].q = t.value;

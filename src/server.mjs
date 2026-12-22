@@ -55,7 +55,8 @@ function baseHeaders(res, { indexable = false } = {}) {
 	res.setHeader('X-Content-Type-Options', 'nosniff');
 	res.setHeader('Referrer-Policy', 'same-origin');
 	res.setHeader('X-Frame-Options', 'DENY');
-	res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+	// allow-popups: windows opened from here can answer (Continue in dnAI-e); pages that open this one still get no handle.
+	res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
 	res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
 	res.setHeader('Permissions-Policy', 'camera=(), microphone=(self), geolocation=(), payment=(), usb=()'); // microphone: the editor's audio recorder (2026.12.17)
 	if (!indexable) res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive');
@@ -719,10 +720,35 @@ function obsBookmarks() {
 	return out;
 }
 
-function graph(v, center, depth = 1, orphans = false) {
+/** The whole map leaves imported chats out (hundreds of notes that only link to their lists). chatsToo adds them as one dot
+ *  per topic. A map around one note always shows what that note links to. */
+function graph(v, center, depth = 1, orphans = false, chatsToo = false) {
+	if (center) return graphOf(v, center, depth, orphans, null);
+	const topics = new Map(); const spot = (e) => { if (!chats.isImported(e)) return null; if (!chatsToo || !chats.isTranscript(e)) return ''; const g = chats.groupOf(e); return g === 'Private' ? '' : 'chats:' + g; };
+	const r = graphOf(v, center, depth, orphans, spot);
+	r.hidden = 0; for (const { e, L } of visible(v)) if (L >= A.TITLE && chats.isTranscript(e)) { r.hidden++; const g = chats.groupOf(e); if (chatsToo && g !== 'Private') { if (!topics.has(g)) topics.set(g, new Set()); topics.get(g).add(String(e.fm.chat_id)); } }
+	if (topics.size) {
+		r.nodes.push({ id: 'chats:', title: 'ChatGPT', group: 'ChatGPT', url: '/chats', big: 1 });
+		for (const [g, s] of topics) { if (!g) continue; r.nodes.push({ id: 'chats:' + g, title: `${g} (${s.size})`, group: 'ChatGPT', url: '/chats?topic=' + encodeURIComponent(g), size: s.size }); r.links.push({ s: 'chats:', t: 'chats:' + g }); }
+	}
+	return r;
+}
+function graphOf(v, center, depth, orphans, spot) {
 	const nodes = new Map(); const links = [];
 	const ok = (p) => { const e = idx.get(p); return e && A.level(e, v) >= A.TITLE ? e : null; };
-	const all = idx.allLinks();
+	let all = idx.allLinks();
+	const extra = [];
+	if (spot) {
+		const at = new Map(); const where = (p) => { if (!at.has(p)) { const e = idx.get(p); at.set(p, e ? spot(e) : null); } return at.get(p); };
+		const seen = new Set();
+		all = all.filter((l) => {
+			const a = where(l.src), b = where(l.dst); if (a === null && b === null) return true;
+			// A note of the person's own that links to a chat keeps its line, to the chat's topic.
+			if (a === null && b && ok(l.src) && ok(l.dst)) { const k = l.src + '\0' + b; if (!seen.has(k)) { seen.add(k); extra.push([l.src, b]); } }
+			return false;
+		});
+		for (const [p] of extra) nodes.set(p, idx.get(p));
+	}
 	if (center) {
 		const seen = new Set([center]); let frontier = [center];
 		// Walk only through notes the viewer can see: a hidden note in between would otherwise bring in notes that are
@@ -739,9 +765,10 @@ function graph(v, center, depth = 1, orphans = false) {
 	} else {
 		for (const l of all) { for (const p of [l.src, l.dst]) { if (!nodes.has(p)) { const e = ok(p); if (e) nodes.set(p, e); } } }
 		// 2026.12.20: notes without links too (the graph's "orphans" switch), only ones the viewer can see.
-		if (orphans) for (const { e } of visible(v)) if (!nodes.has(e.path) && !e.is_dir && ['note', 'base', 'canvas'].includes(e.kind) && A.level(e, v) >= A.TITLE) nodes.set(e.path, e);
+		if (orphans) for (const { e } of visible(v)) if (!nodes.has(e.path) && !e.is_dir && (!spot || spot(e) === null) && ['note', 'base', 'canvas'].includes(e.kind) && A.level(e, v) >= A.TITLE) nodes.set(e.path, e);
 	}
 	for (const l of all) if (nodes.has(l.src) && nodes.has(l.dst)) links.push({ s: l.src, t: l.dst });
+	for (const [s, t] of extra) links.push({ s, t });
 	const group = (p) => { const s = p.split('/'); return A.isReadOnlyArea(p) ? s.slice(0, 2).join('/') : s[0]; };
 	// Tags only for notes the viewer can read (group queries like tag:#x colour by them).
 	return { nodes: [...nodes.values()].slice(0, 3000).map((e) => ({ id: e.path, title: e.title, group: group(e.path), ...(e.tags?.length && A.level(e, v) >= A.READ ? { tags: e.tags } : {}) })), links };
@@ -1412,7 +1439,7 @@ async function api(req, res, url, ctx) {
 	case 'GET /api/v1/graph': {
 		const c = q.get('path') ? cleanPath(q.get('path')) : '';
 		if (c && levelOf(c, v) < A.TITLE) return notFound();
-		return json(res, 200, graph(v, c, Number(q.get('depth')) || 1, q.get('orphans') === '1'));
+		return json(res, 200, graph(v, c, Number(q.get('depth')) || 1, q.get('orphans') === '1', q.get('chats') === '1'));
 	}
 	// Imported chats as conversations (the Chats view). For a person signed in; the same access rules as the notes.
 	case 'GET /api/v1/chats': {
@@ -1427,6 +1454,22 @@ async function api(req, res, url, ctx) {
 		}
 		return json(res, 200, { chats: rows.map((c) => ({ id: c.id, title: c.title, updated: c.updated, ...(c.group ? { group: c.group } : {}) })) });
 	}
+	// Chats to take elsewhere: { ids, n? (one chat: the messages of the version shown), format: json | md }.
+	case 'POST /api/v1/chats/export': {
+		if (token || !session) return notFound();
+		const b = await readJson(req, 512 * 1024); const ids = [...new Set((Array.isArray(b.ids) ? b.ids : []).map(String))]; if (!ids.length || ids.length > 5000) throw httpError(400, 'Choose the chats first');
+		const by = new Map(chats.chatRows(visible(v).filter(({ e, L }) => L >= A.READ && chats.isTranscript(e)).map(({ e }) => e)).map((r) => [r.id, r])); const rows = ids.map((i) => by.get(i)).filter(Boolean); if (!rows.length) return notFound();
+		const one = (r) => chats.forExport(r, chats.parseChat(chats.ordered(r.files).map((e) => splitFrontMatter(readVault(e.path)).body)), rows.length === 1 && Array.isArray(b.n) ? b.n.slice(0, 20000).map(String) : null);
+		const name = (r) => r.path.split('/').pop().replace(/\.md$/i, ''); const file = (n, type) => ({ 'Content-Type': type, 'Content-Disposition': `attachment; filename="${n.replace(/[^\w .,()-]/g, '_')}"`, 'Cache-Control': 'no-store' });
+		if (b.format === 'md' && rows.length === 1) return send(res, 200, chats.asMarkdown(one(rows[0])), file(name(rows[0]) + '.md', 'text/markdown; charset=utf-8'));
+		if (b.format === 'md') {
+			res.writeHead(200, file(`chats-${rows.length}.zip`, 'application/zip')); const z = zipWriter((x) => res.write(x));
+			for (const r of rows) z.add(name(r) + '.md', Buffer.from(chats.asMarkdown(one(r))), Date.now()); z.end(); return res.end();
+		}
+		// JSON is written chat by chat, so a large choice never sits in memory at once.
+		res.writeHead(200, file(rows.length === 1 ? name(rows[0]) + '.json' : `chats-${rows.length}.json`, 'application/json; charset=utf-8')); res.write('{"chats":[');
+		rows.forEach((r, i) => res.write((i ? ',\n' : '\n') + JSON.stringify(one(r)))); return res.end('\n]}\n');
+	}
 	case 'GET /api/v1/chat': {
 		if (token || !session) return notFound();
 		const id = String(q.get('id') || ''); const mine = visible(v).filter(({ e, L }) => L >= A.READ && chats.isTranscript(e) && String(e.fm.chat_id) === id).map(({ e }) => e);
@@ -1440,7 +1483,7 @@ async function api(req, res, url, ctx) {
 		}
 		const words = String(q.get('q') || '').toLowerCase().split(/\s+/).filter(Boolean).slice(0, 12); const hits = words.length ? [...c.msgs.values()].filter((m) => { const t = m.text.toLowerCase(); return words.every((w) => t.includes(w)); }).map((m) => m.n) : [];
 		const hp = c.handover ? idx.resolveWiki(c.handover, row.path, keepNote(v)) : null;
-		return json(res, 200, { id, title: row.title, path: row.path, created: row.created, updated: row.updated, group: row.group, handover: hp && levelOf(hp, v) >= A.READ ? hp : '', segs: c.segs, msgs: [...c.msgs.values()].map(({ n, who, at }) => ({ n, who, at })), hits });
+		return json(res, 200, { id, title: row.title, path: row.path, created: row.created, updated: row.updated, group: row.group, handover: hp && levelOf(hp, v) >= A.READ ? hp : '', paths: files.map((f) => f.path), segs: c.segs, msgs: [...c.msgs.values()].map(({ n, who, at }) => ({ n, who, at })), hits });
 	}
 	case 'GET /api/v1/tasks': {
 		// Tasks from every note the viewer can read. ?status=open|done|all &before=YYYY-MM-DD &q=words &path=one note.

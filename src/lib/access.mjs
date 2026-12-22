@@ -37,7 +37,7 @@ export function cleanBookmark(b) {
 }
 function cleanGraph(g) {
 	const groups = (Array.isArray(g.groups) ? g.groups : []).slice(0, 20).map((x) => ({ q: str(x?.q, 200), color: /^#[0-9a-fA-F]{6}$/.test(x?.color || '') ? x.color : '#18A898' })).filter((x) => x.q);
-	return { search: str(g.search, 200), orphans: g.orphans === true, groups, depth: [1, 2, 3].includes(g.depth) ? g.depth : 1, labels: g.labels === false ? false : true };
+	return { search: str(g.search, 200), orphans: g.orphans === true, ...(g.chats === true ? { chats: true } : {}), groups, depth: [1, 2, 3].includes(g.depth) ? g.depth : 1, labels: g.labels === false ? false : true };
 }
 export function setPrefs(uid, p) {
 	const clean = {
