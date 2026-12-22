@@ -164,10 +164,14 @@ async function treeHtml(dir) {
 	if (items.length > LIMIT) rows.push(`<li class="t-more"><a href="${folderUrl(dir)}">${items.length - LIMIT} more…</a></li>`);
 	return rows.join('');
 }
+const chatsMod = () => import('/static/chats.js?v=' + BUILD);
+const chatCtx = () => ({ api, esc, icon, main, navigate, toast, store, enc, drawer, narrow, me, openModal, showTab: async () => { sideTab = 'chats'; store.set('tab', sideTab); await renderSide(); } });
 async function renderSide() {
+	sidebar.classList.toggle('chats', sideTab === 'chats');
 	$$('.side-tabs button').forEach((b) => b.setAttribute('aria-selected', String(b.dataset.tab === sideTab)));
 	const body = $('#sideBody');
 	try {
+		if (sideTab === 'chats') { await (await chatsMod()).showList(chatCtx()); return; }
 		if (sideTab === 'files') {
 			body.innerHTML = `<ul class="tree">${await treeHtml('')}</ul>`;
 		} else if (sideTab === 'bookmarks') {
@@ -290,7 +294,7 @@ const routes = [
 	[/^\/today$/, () => viewDaily('')],
 	[/^\/daily\/(\d{4}-\d{2}-\d{2})$/, (m) => viewDaily(m[1])],
 	[/^\/clip$/, () => viewClip()],
-	[/^\/chats(?:\/([\w-]+))?$/, async (m) => { const x = await import('/static/chats.js?v=' + BUILD); await x.viewChats(m[1] || '', { api, esc, icon, main, navigate, toast, store, enc, drawer, narrow, me, openModal }); }],
+	[/^\/chats(?:\/([\w-]+))?$/, async (m) => (await chatsMod()).viewChats(m[1] || '', chatCtx())],
 	[/^\/tasks$/, viewTasks],
 	[/^\/calendar$/, viewCalendar],
 	[/^\/trash$/, viewTrash],
@@ -307,8 +311,7 @@ async function navigate(url, { replace = false } = {}) {
 async function render() {
 	hoverHide();
 	const path = location.pathname;
-	document.body.classList.toggle('chats', /^\/chats(\/|$)/.test(path));
-	const cl = $('#chatsLink'); if (cl) { const on = document.body.classList.contains('chats'); cl.textContent = on ? 'All notes' : 'Chats'; cl.href = on ? '/' : '/chats'; }
+	document.body.classList.remove('is-chat');
 	current = { path: '' };
 	editorApi = null;
 	stopGraphs();
@@ -318,7 +321,7 @@ async function render() {
 		if (m) {
 			main.innerHTML = '<div class="loading">Loading…</div>';
 			try { await fn(m); } catch (e) { if (e.message !== 'Signed out') main.innerHTML = `<h1 class="page-title">${e.status === 404 ? 'Not found' : 'Something went wrong'}</h1><p class="muted">${esc(e.status === 404 ? 'There is no note here, or it is not shared with you.' : e.message)}</p><p><a class="btn" href="/">Home</a></p>`; }
-			if (path.startsWith('/chats/')) { /* the chat places itself */ } else if (!location.hash) window.scrollTo(0, 0); else document.getElementById(decodeURIComponent(location.hash.slice(1)))?.scrollIntoView();
+			if (document.body.classList.contains('is-chat')) { /* a chat places itself */ } else if (!location.hash) window.scrollTo(0, 0); else document.getElementById(decodeURIComponent(location.hash.slice(1)))?.scrollIntoView();
 			markActive();
 			return;
 		}
@@ -521,9 +524,12 @@ function canvasBoard(host, cv) {
 async function viewNote(p) {
 	current.path = p;
 	const view = new URLSearchParams(location.search).get('view') || '';
-	const n = await api('/api/v1/note?path=' + encodeURIComponent(p) + (view ? '&view=' + encodeURIComponent(view) : ''));
+	const asText = view === 'text' || !me.chats, here = location.pathname + location.search;
+	const n = await api('/api/v1/note?path=' + encodeURIComponent(p) + (asText ? '' : '&chat=1') + (view ? '&view=' + encodeURIComponent(view) : ''));
+	if (location.pathname + location.search !== here) return; // gone elsewhere meanwhile (quick back or forward)
 	document.title = n.title + ' · dnaie_md';
 	revealInTree(p);
+	if (n.chat) return (await chatsMod()).openChat(n, chatCtx());
 	if (n.kind === 'locked' || n.kind === 'file') { main.innerHTML = lockedCard(n); return; }
 	if (n.kind === 'canvas' && !n.titleOnly) {
 		main.innerHTML = `${crumbs(p)}<div class="note-head"><h1>${esc(n.title)}</h1><div class="note-tools">${n.editable ? `<a class="btn small" href="/edit/${enc(p)}">${icon('edit')} Edit as text</a>` : ''}<a class="btn small" href="/api/v1/raw?path=${encodeURIComponent(p)}" target="_blank" rel="noopener">Source</a>${me.history ? `<a class="btn small" href="/history/${enc(p)}">${icon('history')} History</a>` : ''}</div></div>
@@ -546,7 +552,7 @@ async function viewNote(p) {
 	const bl = n.backlinks || { items: [], privateCount: 0 };
 	main.innerHTML = `<div class="note-wrap"><article>
 		${crumbs(p)}
-		<div class="note-head"><h1>${esc(n.title)}</h1><div class="note-tools">
+		<div class="note-head"><h1>${esc(n.title)}</h1><div class="note-tools">${chatButton(n)}
 			${n.editable ? `<a class="btn small" href="/edit/${enc(p)}" title="Edit (E)">${icon('edit')} Edit</a>` : ''}
 			${me.history ? `<a class="btn small" href="/history/${enc(p)}">${icon('history')} History</a>` : ''}
 			<button class="btn small" id="copyPath" title="Copy the path for an AI or a link">${icon('copy')} Copy</button>
@@ -565,6 +571,7 @@ async function viewNote(p) {
 		<section class="panel"><h2>Links <a class="small-link" href="/graph?path=${encodeURIComponent(p)}&amp;depth=2">Open local graph</a></h2><canvas class="mini-graph" id="miniGraph" aria-label="Notes linked to and from this note"></canvas></section>
 		${n.origin ? `<section class="panel"><h2>Source</h2><p class="muted">${esc(n.origin)}</p></section>` : ''}
 	</aside></div>`;
+	$('#chatTopic')?.addEventListener('click', async (e) => { store.set('chatGroup', e.currentTarget.dataset.topic); await chatCtx().showTab(); if (narrow()) drawer(true); });
 	$('#copyPath').addEventListener('click', async () => {
 		try { await navigator.clipboard.writeText(location.origin + '/api/v1/raw?path=' + encodeURIComponent(p)); toast('Raw markdown link copied'); } catch { toast(p); }
 	});
@@ -1592,6 +1599,13 @@ async function viewHistory(p) {
 	if (items[0]) show(items[0].rev);
 }
 
+/** Imported ChatGPT notes: a way into the Chats view, at that chat or topic. */
+function chatButton(n) {
+	const f = n.fm || {}; if (!me.chats) return ''; const b = (u, t) => `<a class="btn small primary" href="${esc(u)}">${icon('chat')} ${t}</a>`;
+	if (/^(chat(gpt)?-transcript|chatgpt-handover)$/.test(f.type || '') && /^[\w-]{8,80}$/.test(f.chat_id || '')) return b(f.type === 'chatgpt-handover' ? '/chats/' + f.chat_id : noteUrl(n.path), f.type === 'chatgpt-handover' ? 'Open the chat' : 'Show as chat');
+	if (f.type !== 'index' || !(n.tags || []).includes('chatgpt')) return ''; const m = /^ChatGPT: (.+)$/.exec(n.title); return `<button class="btn small primary" id="chatTopic" data-topic="${esc(m ? m[1] : '')}">${icon('chat')} Browse these chats</button>`;
+}
+
 // ---- Import from ChatGPT (Settings): upload in small pieces, then the server converts and checks it ----
 let ciUp = null; // the running upload: { stop }
 async function chatImport(known) {
@@ -2084,7 +2098,7 @@ function usernameHint(h) {
 // ---- Start ----
 (async function start() {
 	try { me = await api('/api/v1/me'); } catch (e) { if (e.message !== 'Signed out') main.innerHTML = `<p class="err">${esc(e.message)}</p>`; return; }
-	if ($('#chatsLink')) $('#chatsLink').hidden = !me.chats;
+	$('#chatsTab').hidden = !me.chats; if (!me.chats && sideTab === 'chats') sideTab = 'files';
 	if (!me.editor) $('#newBtn')?.remove();
 	if (me.exposed) {
 		const b = document.createElement('div'); b.className = 'warn-banner'; b.setAttribute('role', 'alert');

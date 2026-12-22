@@ -1283,6 +1283,9 @@ async function api(req, res, url, ctx) {
 	}
 	case 'GET /api/v1/note': {
 		const p = path_();
+		// ?chat=1: a transcript is shown as its conversation, so the note itself needn't be rendered or sent.
+		const te = q.get('chat') === '1' && session ? idx.get(p) : null;
+		if (te && chats.isTranscript(te) && A.level(te, v) >= A.READ) return json(res, 200, { ...entryOut(te, A.READ), chat: String(te.fm.chat_id), editable: A.level(te, v) === A.WRITE });
 		const n = noteJson(p, v, { render: q.get('render') !== '0', view: q.get('view') || '' });
 		return n ? json(res, 200, n) : notFound();
 	}
@@ -1323,7 +1326,7 @@ async function api(req, res, url, ctx) {
 	}
 	case 'GET /api/v1/recent': {
 		const lim = Math.min(200, Number(q.get('limit')) || 40);
-		const items = visible(v).filter(({ e, L }) => L >= A.TITLE && (e.kind === 'note' || e.kind === 'text')).sort((a, b) => b.e.mtime - a.e.mtime).slice(0, lim).map(({ e, L }) => entryOut(e, L));
+		const items = visible(v).filter(({ e, L }) => L >= A.TITLE && (e.kind === 'note' || e.kind === 'text') && (token || !chats.isImported(e))).sort((a, b) => b.e.mtime - a.e.mtime).slice(0, lim).map(({ e, L }) => entryOut(e, L));
 		return json(res, 200, { items });
 	}
 	case 'GET /api/v1/backlinks': { const p = path_(); if (levelOf(p, v) < A.TITLE) return notFound(); return json(res, 200, backlinksFor(p, v)); }
@@ -1482,8 +1485,11 @@ async function api(req, res, url, ctx) {
 			return json(res, 200, { messages: out });
 		}
 		const words = String(q.get('q') || '').toLowerCase().split(/\s+/).filter(Boolean).slice(0, 12); const hits = words.length ? [...c.msgs.values()].filter((m) => { const t = m.text.toLowerCase(); return words.every((w) => t.includes(w)); }).map((m) => m.n) : [];
+		// ?path=: the note that was opened (a later part or the other versions): the message it starts with.
+		const opened = q.get('path') ? files.find((e) => e.path === q.get('path')) : null; let start = '';
+		if (opened && opened !== files[0]) start = chats.parseChat([splitFrontMatter(readVault(opened.path)).body]).msgs.keys().next().value || '';
 		const hp = c.handover ? idx.resolveWiki(c.handover, row.path, keepNote(v)) : null;
-		return json(res, 200, { id, title: row.title, path: row.path, created: row.created, updated: row.updated, group: row.group, handover: hp && levelOf(hp, v) >= A.READ ? hp : '', paths: files.map((f) => f.path), segs: c.segs, msgs: [...c.msgs.values()].map(({ n, who, at }) => ({ n, who, at })), hits });
+		return json(res, 200, { id, title: row.title, path: row.path, created: row.created, updated: row.updated, group: row.group, handover: hp && levelOf(hp, v) >= A.READ ? hp : '', paths: files.map((f) => f.path), start, segs: c.segs, msgs: [...c.msgs.values()].map(({ n, who, at }) => ({ n, who, at })), hits });
 	}
 	case 'GET /api/v1/tasks': {
 		// Tasks from every note the viewer can read. ?status=open|done|all &before=YYYY-MM-DD &q=words &path=one note.

@@ -21,8 +21,8 @@ imports per workspace. On your own install there is no limit unless you set one 
 
 ## Browse them like a chat app
 
-**Chats** (at the foot of the sidebar, or `/chats`) lists every chat by date with search and a topic filter, and shows each one as a
-conversation. The small arrows switch between edited or regenerated versions. Topics are the folders the chats are in; chats in a
+Every imported chat opens as a conversation, wherever you open it from; **Show as text** shows the note itself, to edit it or see its
+history. The **Chats** tab in the sidebar lists them by date, with search and a topic filter. The small arrows switch between edited or regenerated versions. Topics are the folders the chats are in; chats in a
 folder called `Private` only show when you choose Private chats. It is read-only: the notes stay as they are.
 
 **Continue** takes a chat elsewhere, in the version you are looking at. **Select** in the list does the same for several chats.
