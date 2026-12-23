@@ -851,6 +851,7 @@ function llmsTxt(v) {
 	t += `- [Search](${u}/api/v1/search?q=term): full-text search with snippets; \`limit\`, \`offset\`, \`prefix\`\n`;
 	t += `- [Note](${u}/api/v1/note?path=PATH): JSON with markdown, front-matter, backlinks and outline (\`render=0\` skips HTML)\n`;
 	t += `- [Raw](${u}/api/v1/raw?path=PATH): the markdown file itself\n`;
+	t += `- [File](${u}/api/v1/file?path=PATH): a picture, sound, video or PDF, as it is\n`;
 	t += `- [Tags](${u}/api/v1/tags), [Recent](${u}/api/v1/recent), [Graph](${u}/api/v1/graph), [Backlinks](${u}/api/v1/backlinks?path=PATH) (with the linking line as \`context\`), [Outgoing links](${u}/api/v1/outgoing?path=PATH) (unresolved ones marked \`missing\`), [Random note](${u}/api/v1/random), [Properties](${u}/api/v1/properties) (every front-matter property with its type and count), [Base view](${u}/api/v1/base?path=PATH.base&view=NAME) (an Obsidian Bases view as rows; \`format=csv\`), [Tasks](${u}/api/v1/tasks?status=open) (\`- [ ]\` lines by note; \`status=open|done|all\`, \`before=YYYY-MM-DD\`, \`q\`), [Calendar](${u}/api/v1/calendar?month=YYYY-MM) (daily notes and tasks due), [Bookmarks](${u}/api/v1/bookmarks), [Trash](${u}/api/v1/trash) (deleted in the last 30 days; POST /api/v1/trash/restore {path} with write access), [AI preferences](${u}/api/v1/ai-preferences) (how the person likes AI agents to work and respond: a guide; read it first), graph \`?orphans=1\` or \`?path=PATH&depth=1-3\`\n\n`;
 	for (const [g, list] of groups) {
 		t += `## ${g} (${list.length})\n\n`;
@@ -887,7 +888,19 @@ function checkWritableAny(p, v) {
 	if (e0) throw refuse();
 }
 
+/** The list is only refreshed now and then, so a note put or changed on the disk by something else can be missing from it.
+ *  Before a save, look at the file itself; if it isn't the version we know, take it in and keep it in the history first.
+ *  (2026-12-23: adding a line to such a note replaced the whole note.) */
+async function freshen(p) {
+	const f = p && vaultFile(p); let now = null;
+	try { if (f && fs.statSync(f).isFile()) now = sha256(readVault(p)).slice(0, 16); } catch { /* no such file */ }
+	if (now === (idx.get(p)?.hash ?? null)) return;
+	idx.update();
+	await gitv.commitOutside();
+}
+
 async function saveNote(p, content, v, { baseHash, message, allowRedact, autosave = false }) {
+	await freshen(p);
 	checkWritablePath(p, v);
 	if (typeof content !== 'string' || content.length > 2 * 1024 * 1024) throw httpError(400, 'Content missing or too large');
 	const e = idx.get(p);
@@ -1293,6 +1306,13 @@ async function api(req, res, url, ctx) {
 		const p = path_(); const e = idx.get(p);
 		if (!e || A.level(e, v) < A.READ || !['note', 'text', 'base', 'canvas'].includes(e.kind)) return notFound();
 		return send(res, 200, readVault(p), { 'Content-Type': (e.kind === 'note' ? 'text/markdown' : e.kind === 'canvas' ? 'application/json' : 'text/plain') + '; charset=utf-8', 'Cache-Control': 'no-store' });
+	}
+	case 'GET /api/v1/file': {
+		// A picture, sound, video or PDF, for tokens too (a session uses /file/ in the page). A token must also be able to
+		// read every note that uses the file: a picture in a shared folder that belongs to a private note stays private.
+		const p = path_();
+		if (token && p && idx.isAttachment(p)) for (const src of idx.attachmentRefs(p)) if (levelOf(src, v) < A.READ) return notFound();
+		return serveVaultImage(req, res, v, encodeURIComponent(p || ''));
 	}
 	case 'GET /api/v1/search': {
 		const pre = cleanPath(q.get('prefix') || '') ?? '';
@@ -1710,6 +1730,7 @@ async function api(req, res, url, ctx) {
 		const text = String(b.text || '').trim();
 		if (!p) throw httpError(400, 'path required');
 		if (!text) throw httpError(400, 'text required');
+		await freshen(p);
 		const e = idx.get(p);
 		const content = e ? readVault(p).replace(/\s*$/, '') + '\n\n' + text + '\n' : (b.title ? `# ${String(b.title).replace(/[\r\n]+/g, ' ').slice(0, 200)}\n\n` : '') + text + '\n';
 		return json(res, 200, await saveNote(p, content, v, { baseHash: e?.hash, message: b.message || `${e ? 'Append to' : 'Create'} ${p}`, allowRedact: !!b.allowRedact }));
@@ -2177,6 +2198,12 @@ async function internal(req, res) {
 	if (!o || typeof o.op !== 'string') return json(res, 403, { error: 'forbidden' });
 	const c = config();
 	switch (o.op) {
+	case 'recent': {
+		// For the owner's own home screen (dnaie.com/home): the latest notes by title. Nothing from Personal, Only me or Private folders, no imported chats.
+		const own = [...ownZones(c.owner), ...A.privateFolders()], hid = (x) => own.some((z) => x === z || x.startsWith(z + '/')) || x.split('/').some((d) => /^(private|\..*)$/i.test(d));
+		const items = [...idx.all().values()].filter((e) => e.kind === 'note' && !hid(e.path) && !chats.isImported(e)).sort((x, y) => y.mtime - x.mtime).slice(0, 4);
+		return json(res, 200, { items: items.map((e) => ({ title: String(e.title || '').slice(0, 120), path: e.path, at: Math.floor(e.mtime / 1000) })) });
+	}
 	case 'info': return json(res, 200, { owner: c.owner, quota: quota.limit(), used: quota.usage(true), entries: idx.all().size, personalRoots: ownZones(c.owner), history: gitv.enabled(), version: VERSION });
 	case 'token': {
 		if (!/^[A-Za-z0-9-]{8,60}$/.test(String(o.id || '')) || !/^[0-9a-f]{64}$/.test(String(o.hash || ''))) return json(res, 400, { error: 'bad token' });
