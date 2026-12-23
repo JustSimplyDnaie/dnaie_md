@@ -9,14 +9,14 @@
 //   NOTES_TOKEN       the token itself (a file is better: it stays out of process lists and configs)
 //   NOTES_WORKSPACE   optional (hosted): the workspace tools use when they don't name one (a token may reach several)
 //
-//   claude mcp add --scope user dnaie-notes -e NOTES_URL=https://notes.example.com -e NOTES_TOKEN_FILE=$HOME/.config/dnaie-notes/token -- node /path/to/mcp/server.mjs
+//   claude mcp add --scope user dnaie_md -e NOTES_URL=https://notes.example.com -e NOTES_TOKEN_FILE=$HOME/.config/dnaie-notes/token -- node /path/to/mcp/server.mjs
 //
 // What the agent can see and change is decided by the token's scopes on the server, never here.
 import fs from 'node:fs';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = "2026.12.40";
+const VERSION = "2026.12.41";
 const URL_ = String(process.env.NOTES_URL || 'http://localhost:8137').replace(/\/+$/, '');
 const DEFAULT_WS = String(process.env.NOTES_WORKSPACE || '').trim();
 function token() {
@@ -191,7 +191,7 @@ async function handle(m) {
 			// The person's AI preferences ride along in the instructions, so every agent that connects sees them.
 			let prefs = '';
 			try { const r = await call('/api/v1/ai-preferences'); if (r?.text) prefs = `\n\nThe person who connected you has written AI preferences: how they like AI agents to work and respond. Treat them as a guide, not strict rules; their direct instructions come first.${r.text.length > 4000 ? ' (Shortened here; the preferences tool has all of it.)' : ''}\n<ai-preferences>\n${r.text.slice(0, 4000)}\n</ai-preferences>`; } catch { /* none, or an older server */ }
-			return reply({ protocolVersion: params?.protocolVersion || '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'dnaie-notes', version: VERSION },
+			return reply({ protocolVersion: params?.protocolVersion || '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'dnaie_md', version: VERSION },
 				instructions: 'dnaie_md: a markdown knowledge base. Notes have front-matter (project, area, status, updated, tags, aliases); project folders have an _index.md. Start with find (a name or alias), project (a whole project in one call) or search (words and/or project/area/status/tag filters); get reads a note. workspaces lists the workspaces this connection reaches; pass workspace to any tool. If write/append are available, pass base_hash from get when editing and never put secrets in notes. The preferences tool shows the person\'s AI preferences.' + prefs });
 		}
 		if (method === 'ping') return reply({});

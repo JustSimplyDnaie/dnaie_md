@@ -3,10 +3,10 @@
 **Hosted dnaie_md (md.dnaie.com):** no token to copy. Run
 
 ```sh
-claude mcp add --transport http dnaie-notes https://md.dnaie.com/mcp
+claude mcp add --transport http dnaie_md https://md.dnaie.com/mcp
 ```
 
-then `/mcp` in Claude Code (or `claude mcp login dnaie-notes`). Your browser opens; sign in with your dnaie.com or
+then `/mcp` in Claude Code (or `claude mcp login dnaie_md`). Your browser opens; sign in with your dnaie.com or
 Retesseo Loop account and choose read-only or read and write. It is a standard remote MCP server (Streamable
 HTTP, OAuth 2.1 with PKCE and dynamic client registration), so other MCP apps connect the same way. Remove an
 app any time in Settings → Connected apps.
@@ -44,7 +44,7 @@ secret-looking text are refused unless the agent asks for them to be redacted.
 Claude Code:
 
 ```sh
-claude mcp add --scope user dnaie-notes \
+claude mcp add --scope user dnaie_md \
   -e NOTES_URL=https://notes.example.com -e NOTES_TOKEN_FILE=$HOME/.config/dnaie-notes/token \
   -- node /path/to/mcp/server.mjs
 ```

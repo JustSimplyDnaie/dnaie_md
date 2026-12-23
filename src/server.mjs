@@ -724,12 +724,12 @@ function obsBookmarks() {
  *  per topic. A map around one note always shows what that note links to. */
 function graph(v, center, depth = 1, orphans = false, chatsToo = false) {
 	if (center) return graphOf(v, center, depth, orphans, null);
-	const topics = new Map(); const spot = (e) => { if (!chats.isImported(e)) return null; if (!chatsToo || !chats.isTranscript(e)) return ''; const g = chats.groupOf(e); return g === 'Private' ? '' : 'chats:' + g; };
+	const topics = new Map(), from = new Set(); const spot = (e) => { if (!chats.isImported(e)) return null; if (!chatsToo || !chats.isTranscript(e)) return ''; const g = chats.groupOf(e); return g === 'Private' ? '' : 'chats:' + g; };
 	const r = graphOf(v, center, depth, orphans, spot);
-	r.hidden = 0; for (const { e, L } of visible(v)) if (L >= A.TITLE && chats.isTranscript(e)) { r.hidden++; const g = chats.groupOf(e); if (chatsToo && g !== 'Private') { if (!topics.has(g)) topics.set(g, new Set()); topics.get(g).add(String(e.fm.chat_id)); } }
+	r.hidden = 0; for (const { e, L } of visible(v)) if (L >= A.TITLE && chats.isTranscript(e)) { r.hidden++; const g = chats.groupOf(e); if (chatsToo && g !== 'Private') { from.add(chats.sourceOf(e)); if (!topics.has(g)) topics.set(g, new Set()); topics.get(g).add(String(e.fm.chat_id)); } }
 	if (topics.size) {
-		r.nodes.push({ id: 'chats:', title: 'ChatGPT', group: 'ChatGPT', url: '/chats', big: 1 });
-		for (const [g, s] of topics) { if (!g) continue; r.nodes.push({ id: 'chats:' + g, title: `${g} (${s.size})`, group: 'ChatGPT', url: '/chats?topic=' + encodeURIComponent(g), size: s.size }); r.links.push({ s: 'chats:', t: 'chats:' + g }); }
+		const name = from.size > 1 ? 'Chats' : [...from][0]; r.nodes.push({ id: 'chats:', title: name, group: name, url: '/chats', big: 1 });
+		for (const [g, s] of topics) { if (!g) continue; r.nodes.push({ id: 'chats:' + g, title: `${g} (${s.size})`, group: name, url: '/chats?topic=' + encodeURIComponent(g), size: s.size }); r.links.push({ s: 'chats:', t: 'chats:' + g }); }
 	}
 	return r;
 }
@@ -1237,7 +1237,7 @@ async function api(req, res, url, ctx) {
 			}
 		})(VAULT, '');
 		const stamp = new Date().toISOString().slice(0, 10);
-		res.writeHead(200, { 'Content-Type': 'application/zip', 'Content-Disposition': `attachment; filename="dnaie-notes-${stamp}.zip"`, 'Cache-Control': 'no-store' });
+		res.writeHead(200, { 'Content-Type': 'application/zip', 'Content-Disposition': `attachment; filename="dnaie_md-${stamp}.zip"`, 'Cache-Control': 'no-store' });
 		const z = zipWriter((b) => res.write(b));
 		for (const r of files.sort()) {
 			const e = idx.get(r) || { path: r, kind: isMarkdown(r) ? 'note' : isTextDoc(r.split('/').pop()) ? 'text' : 'file', is_dir: false, fm: {} };
@@ -1456,7 +1456,7 @@ async function api(req, res, url, ctx) {
 			return json(res, 200, { ids: [...new Set(ids)].slice(0, 200) });
 		}
 		const names = new Set(rows.map((c) => c.title));
-		return json(res, 200, { chats: rows.map((c) => ({ id: c.id, title: chats.showTitle(c.title, names), updated: c.updated, ...(c.group ? { group: c.group } : {}) })) });
+		return json(res, 200, { chats: rows.map((c) => ({ id: c.id, title: chats.showTitle(c.title, names), updated: c.updated, ...(c.source === 'Claude' ? { source: c.source } : {}), ...(c.group ? { group: c.group } : {}) })) });
 	}
 	// Chats to take elsewhere: { ids, n? (one chat: the messages of the version shown), format: json | md }.
 	case 'POST /api/v1/chats/export': {
@@ -1482,7 +1482,7 @@ async function api(req, res, url, ctx) {
 		const want = String(q.get('n') || '').split(',').filter(Boolean).slice(0, 40);
 		if (want.length) {
 			const env = linkEnv(v, row.path); const html = (t) => renderMarkdown('\n' + t, env).html; const out = {};
-			for (const n of want) { const m = c.msgs.get(n); if (!m) continue; const r = chats.forReading(m.text); out[n] = { html: r.text.trim() ? html(r.text) : '', text: r.text, sources: r.sources ? html(r.sources) : '', count: r.sources ? r.sources.split('\n- ').length : 0 }; }
+			for (const n of want) { const m = c.msgs.get(n); if (!m) continue; const r = chats.forReading(m.text, chats.folded(m.who) && row.source === 'Claude' ? '' : row.source); out[n] = { html: r.text.trim() ? html(r.text) : '', text: r.text, sources: r.sources ? html(r.sources) : '', count: r.sources ? r.sources.split('\n- ').length : 0 }; }
 			return json(res, 200, { messages: out });
 		}
 		const words = String(q.get('q') || '').toLowerCase().split(/\s+/).filter(Boolean).slice(0, 12); const hits = words.length ? [...c.msgs.values()].filter((m) => { const t = m.text.toLowerCase(); return words.every((w) => t.includes(w)); }).map((m) => m.n) : [];
@@ -1491,7 +1491,7 @@ async function api(req, res, url, ctx) {
 		if (opened && opened !== files[0]) start = chats.parseChat([splitFrontMatter(readVault(opened.path)).body]).msgs.keys().next().value || '';
 		const hp = c.handover ? idx.resolveWiki(c.handover, row.path, keepNote(v)) : null;
 		const names = new Set(visible(v).filter(({ e, L }) => L >= A.READ && chats.isTranscript(e)).map(({ e }) => String(e.fm.title || '')));
-		return json(res, 200, { id, title: chats.showTitle(row.title, names), path: row.path, created: row.created, updated: row.updated, group: row.group, handover: hp && levelOf(hp, v) >= A.READ ? hp : '', paths: files.map((f) => f.path), start, segs: c.segs, msgs: [...c.msgs.values()].map(({ n, who, at }) => ({ n, who, at })), hits });
+		return json(res, 200, { id, title: chats.showTitle(row.title, names), source: row.source, path: row.path, created: row.created, updated: row.updated, group: row.group, handover: hp && levelOf(hp, v) >= A.READ ? hp : '', paths: files.map((f) => f.path), start, segs: c.segs, msgs: [...c.msgs.values()].map(({ n, who, at }) => ({ n, who, at, fold: chats.folded(who) || undefined })), hits });
 	}
 	case 'GET /api/v1/tasks': {
 		// Tasks from every note the viewer can read. ?status=open|done|all &before=YYYY-MM-DD &q=words &path=one note.

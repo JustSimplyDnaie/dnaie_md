@@ -1599,14 +1599,14 @@ async function viewHistory(p) {
 	if (items[0]) show(items[0].rev);
 }
 
-/** Imported ChatGPT notes: a way into the Chats view, at that chat or topic. */
+/** Imported ChatGPT and Claude notes: a way into the Chats view, at that chat or topic. */
 function chatButton(n) {
 	const f = n.fm || {}; if (!me.chats) return ''; const b = (u, t) => `<a class="btn small primary" href="${esc(u)}">${icon('chat')} ${t}</a>`;
 	if (/^(chat(gpt)?-transcript|chatgpt-handover)$/.test(f.type || '') && /^[\w-]{8,80}$/.test(f.chat_id || '')) return b(f.type === 'chatgpt-handover' ? '/chats/' + f.chat_id : noteUrl(n.path), f.type === 'chatgpt-handover' ? 'Open the chat' : 'Show as chat');
-	if (f.type !== 'index' || !(n.tags || []).includes('chatgpt')) return ''; const m = /^ChatGPT: (.+)$/.exec(n.title); return `<button class="btn small primary" id="chatTopic" data-topic="${esc(m ? m[1] : '')}">${icon('chat')} Browse these chats</button>`;
+	if (f.type !== 'index' || !(n.tags || []).some((t) => t === 'chatgpt' || t === 'claude-chats')) return ''; const m = /^(?:ChatGPT|Claude): (.+)$/.exec(n.title); return `<button class="btn small primary" id="chatTopic" data-topic="${esc(m ? m[1] : '')}">${icon('chat')} Browse these chats</button>`;
 }
 
-// ---- Import from ChatGPT (Settings): upload in small pieces, then the server converts and checks it ----
+// ---- Import from ChatGPT or Claude (Settings): upload in small pieces, then the server converts and checks it ----
 let ciUp = null; // the running upload: { stop }
 async function chatImport(known) {
 	const box = $('#chatImport'); if (!box) return;
@@ -1614,20 +1614,22 @@ async function chatImport(known) {
 	const j = s.job, up = j?.stage === 'upload', run = j?.stage === 'running', r = j?.result;
 	const pct = up ? Math.floor((j.received / j.size) * 100) : j?.progress || 0;
 	const bar = (label) => `<div class="meter" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}" aria-label="${label}"><i></i></div>`;
-	const pick = (label) => `<div class="row"><input type="file" id="ciFile" accept=".zip,application/zip" class="ci-file" aria-label="ChatGPT export (zip)"></div>
+	const pick = (label) => `<div class="row"><input type="file" id="ciFile" accept=".zip,application/zip" class="ci-file" aria-label="ChatGPT or Claude export (zip)"></div>
 		<div class="row"><label class="radio"><input type="checkbox" id="ciNotice" checked> Put a note on every chat telling AI agents to ask you before reading it</label></div>
 		<div class="row"><button class="btn primary" id="ciGo">${label}</button></div>`;
 	const n = (x, one, many) => `${Number(x).toLocaleString('en-GB')} ${x === 1 ? one : many}`;
-	let html = `<p class="help">Bring in every chat as a note, with pictures and edited or regenerated versions. In ChatGPT, go to Settings, then Data controls, then Export data, and choose the zip it sends you.</p>
-		<p class="help">The chats go in a <strong>ChatGPT</strong> folder that only you can see${me.hosted ? '. They are converted on this server, not sent to any AI, and the zip is deleted afterwards' : ''}. Nothing is masked, so passwords you typed into a chat will be in its note. ${s.max ? `They don't use your storage: imports have their own ${fmtSize(s.max)}${s.used ? ` (${fmtSize(s.used)} used)` : ''}.` : ''}</p>`;
+	let html = `<p class="help">Bring in every chat as a note, with edited or regenerated versions and any pictures the export has. Choose the zip you were sent; it is recognised by itself.</p>
+		<ul class="help"><li><strong>ChatGPT:</strong> Settings, then Data controls, then Export data.</li><li><strong>Claude</strong> (web or desktop app): Settings, then Privacy, then Export data. If you get several zips, import them one after the other.</li></ul>
+		<p class="help">The chats go in a <strong>ChatGPT</strong> or <strong>Claude</strong> folder that only you can see${me.hosted ? '. They are converted on this server, not sent to any AI, and the zip is deleted afterwards' : ''}. Nothing is masked, so passwords you typed into a chat will be in its note. ${s.max ? `They don't use your storage: imports have their own ${fmtSize(s.max)}${s.used ? ` (${fmtSize(s.used)} used)` : ''}.` : ''}</p>`;
 	if (up && ciUp) html += `${bar('Upload')}<p class="help" role="status">Uploading: ${fmtSize(j.received)} of ${fmtSize(j.size)}. Keep this page open.</p><div class="row"><button class="btn" id="ciCancel">Cancel</button></div>`;
 	else if (up) html += `<p class="help">The upload of <strong>${esc(j.name)}</strong> stopped at ${pct}%. Choose the same file to continue.</p>${pick('Continue')}<div class="row"><button class="btn" id="ciCancel">Start over</button></div>`;
 	else if (run) html += `${bar('Import')}<p class="help" role="status">${j.queued ? 'Waiting for another import on this server to finish…' : 'Converting and checking every message…'} You can leave this page.</p>`;
 	else {
+		const from = esc(r?.source || 'ChatGPT'), odd = Object.values(r?.other || {}).reduce((a, x) => a + x, 0);
 		if (j?.stage === 'error') html += `<p class="err" role="alert">${esc(j.error)}</p>${j.retry ? '<div class="row"><button class="btn primary" id="ciRetry">Try again</button></div>' : ''}`;
-		if (r) html += `<div class="ci-done" role="status"><p><strong>Done.</strong> ${n(r.chats, 'chat', 'chats')} and ${n(r.messages, 'message', 'messages')}, every one checked against the export.</p>
-			<p class="help">${[r.added && n(r.added, 'new chat', 'new chats'), r.updated && `${r.updated} updated`, r.same && `${r.same} already here`, r.kept && `${r.kept} left as they are because they were changed here`].filter(Boolean).join(', ')}.${r.missing ? ` ChatGPT left ${n(r.missing, 'file', 'files')} out of the export; they are listed in Chats.` : ''}</p>
-			<div class="row"><a class="btn primary" href="/chats">Open your chats</a> <a class="btn" href="/n/${enc(r.folder + '/Chats.md')}">List as a note</a> <a class="btn" href="/n/${enc(r.folder + '/Sort with AI.md')}">${icon('sparkle')} Sort them with AI</a></div></div><h3 class="sub-h">Import a newer export</h3>`;
+		if (r) html += `<div class="ci-done" role="status"><p><strong>Done.</strong> ${r.source === 'Claude' ? 'From Claude: ' : ''}${n(r.chats, 'chat', 'chats')} and ${n(r.messages, 'message', 'messages')}, every one checked against the export.</p>
+			<p class="help">${[r.added && n(r.added, 'new chat', 'new chats'), r.updated && `${r.updated} updated`, r.same && `${r.same} already here`, r.kept && `${r.kept} left as they are because they were changed here`].filter(Boolean).join(', ')}.${r.missing ? ` ${from} left ${n(r.missing, 'file', 'files')} out of the export; they are listed in ${esc(r.list || 'Chats')}.` : ''}</p>${odd ? `<p class="help">${n(odd, 'item', 'items')} of a kind dnaie_md doesn't know yet (${esc(Object.keys(r.other).join(', '))}) ${odd === 1 ? 'was' : 'were'} kept as plain data in the chats.</p>` : ''}${r.skippedCount ? `<p class="err">${n(r.skippedCount, 'chat', 'chats')} could not be imported: ${r.skipped.slice(0, 5).map((x) => esc(x.title || 'Untitled') + (x.why === 'big' ? ' (too big)' : '')).join(', ')}${r.skippedCount > 5 ? ' and more' : ''}. Keep the zip.</p>` : ''}${r.left?.length ? `<p class="help">Also in the zip, not imported: ${esc(r.left.join(', '))}.</p>` : ''}
+			<div class="row"><a class="btn primary" href="/chats">Open your chats</a> <a class="btn" href="/n/${enc(`${r.folder}/${r.list || 'Chats'}.md`)}">List as a note</a> <a class="btn" href="/n/${enc(`${r.folder}/${r.sort || 'Sort with AI'}.md`)}">${icon('sparkle')} Sort them with AI</a></div></div><h3 class="sub-h">Import another export</h3>`;
 		html += pick('Import');
 	}
 	box.innerHTML = html; const i = $('.meter i', box); if (i) i.style.width = pct + '%';
@@ -1684,7 +1686,7 @@ async function viewSettings() {
 		<div class="row"><a class="btn" href="/api/v1/export" download>${icon('download')} Download everything (zip)</a>${me.history && me.owner ? ' <button class="btn" id="histClear">Clear history</button>' : ''}${me.hosted && host && !host.pinned && host.owner ? ' <button class="btn danger" id="wsDelete">Delete workspace</button>' : ''}</div>
 		<p class="help">The zip holds your notes and images as plain files${me.hosted ? ', ready for any markdown app or a self-hosted dnaie_md' : ''}.${me.history && me.owner ? ' Clearing the history keeps every note as it is now and forgets older versions, which frees their space.' : ''}${me.hosted ? ` <a href="${esc(host?.terms || '/terms')}">Terms</a>${host?.privacy ? ` · <a href="${esc(host.privacy)}">Privacy</a>` : ''}.` : ''}</p></section>` : '';
 	const agents = me.hosted && host ? `<section id="ai"><h2>${icon('sparkle')} Connect your AI</h2><p class="help">Claude Code (or any app that speaks MCP over HTTP) connects with one line; your browser opens, you sign in and choose what it may do.</p>
-		<div class="secret-box" id="mcpCmd">claude mcp add --transport http dnaie-notes ${esc(host.mcpUrl)}</div><div class="row"><button class="btn small" id="mcpCopy">${icon('copy')} Copy</button></div>
+		<div class="secret-box" id="mcpCmd">claude mcp add --transport http dnaie_md ${esc(host.mcpUrl)}</div><div class="row"><button class="btn small" id="mcpCopy">${icon('copy')} Copy</button></div>
 		<h3 class="sub-h">Connected apps</h3>
 		${host.apps.length ? `<div class="table-wrap"><table><thead><tr><th>App</th><th>May</th><th>Last used</th><th></th></tr></thead><tbody>${host.apps.map((a) => `<tr><td>${esc(a.name)}<br><small class="muted">returns to ${esc(a.returnsTo || 'an app')} · allowed ${fmtDate(a.created)}</small></td><td>${a.scope.write ? 'Read and write' : 'Read only'}${a.scope.personal ? ' + Personal' : ''}${a.wsName && host.workspaces?.length > 1 ? `<br><small class="muted">in ${esc(a.wsName)}</small>` : ''}</td><td>${a.lastUsed ? fmtDate(a.lastUsed) : 'Not yet'}</td><td><button class="btn small danger" data-unapp="${esc(a.id)}">Remove</button></td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">None yet.</p>'}</section>` : '';
 	const MODE_LABEL = { hidden: 'Hidden entirely', name: 'Section name only', titles: 'File titles only', team: 'Readable by the team', public: 'Public (when public pages are on)' };
@@ -1700,7 +1702,7 @@ async function viewSettings() {
 		<h3 class="sub-h">Team folders and private folders</h3><div id="folderPrivacy"><p class="muted">Loading…</p></div></section>`
 		: host && !host.owner ? `<section id="team"><h2>${icon('users')} Team</h2><p class="help">You are a member of <strong>${esc(host.workspaceName)}</strong>${host.ownerName ? `, shared with you by <strong>${esc(host.ownerName)}</strong>` : ''}. ${me.readOnlyRules?.length ? `Some folders are read-only for you: ${me.readOnlyRules.map((f) => esc(f) + '/').join(', ')}.` : ''} Folders they keep private don't show up for you at all. AI apps you connect here get exactly your access.</p>${host.workspaces?.length > 1 ? '<p class="help">Your own notes live in your own workspace: switch with the menu at the top of the file list.</p>' : ''}</section>`
 		: me.owner && !me.restricted && me.people && !me.hosted ? `<section id="team"><h2>${icon('users')} Private folders</h2><p class="help">Folders marked <strong>Only me</strong> are invisible to everyone else who signs in here, and to their AI agents.</p><div id="folderPrivacy"><p class="muted">Loading…</p></div></section>` : ''}
-	${storage}${me.owner && !me.restricted ? `<section id="chatgpt"><h2>${icon('download')} Import from ChatGPT</h2><div id="chatImport"><p class="muted">Loading…</p></div></section>` : ''}${agents}
+	${storage}${me.owner && !me.restricted ? `<section id="chatgpt"><h2>${icon('download')} Import from ChatGPT or Claude</h2><div id="chatImport"><p class="muted">Loading…</p></div></section>` : ''}${agents}
 	${aiPrefs ? `<section id="ai-preferences"><h2>AI preferences</h2><p class="help">How you like AI agents (Claude and others) to work and respond: your tone, habits, things to always or never do. A guide for them, not strict rules. Agents connected to dnaie_md see it when they connect, and can read it with the <code>preferences</code> tool; one with write access can add to it when you ask. Only you and your agents see it.</p>
 		<textarea id="aiPrefs" class="ai-prefs" rows="10" maxlength="${aiPrefs.max || 8000}" spellcheck="true" aria-label="Your AI preferences" placeholder="For example:&#10;- Keep replies short; use plain English.&#10;- Tell me before spending money.&#10;- When you start a subagent, say which model and why.">${esc(aiPrefs.text)}</textarea>
 		<div class="row"><button class="btn primary" id="aiPrefsSave">Save AI preferences</button><small class="muted" id="aiPrefsInfo">${aiPrefs.updated ? `Last changed ${fmtDate(aiPrefs.updated)}${aiPrefs.by ? ' by ' + esc(aiPrefs.by) : ''}` : 'Not set yet'} · <span id="aiPrefsCount">${aiPrefs.text.length}</span> / ${aiPrefs.max || 8000}</small></div></section>` : ''}
@@ -1897,7 +1899,7 @@ const COMMANDS = [
 	{ id: 'trash', name: 'Trash (recently deleted)', run: () => navigate('/trash') },
 	{ id: 'theme', name: 'Switch light or dark', run: () => $('#themeBtn').click() },
 	{ id: 'settings', name: 'Settings', run: () => navigate('/settings') },
-	{ id: 'chats', name: 'Chats (imported from ChatGPT)', when: () => !!me?.chats, run: () => navigate('/chats') },
+	{ id: 'chats', name: 'Chats (imported from ChatGPT or Claude)', when: () => !!me?.chats, run: () => navigate('/chats') },
 	{ id: 'hotkeys', name: 'Keyboard shortcuts', keys: '?', run: () => showHotkeys() },
 ];
 function headingCommands() {

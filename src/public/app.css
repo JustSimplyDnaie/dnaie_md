@@ -799,3 +799,4 @@ body.is-chat .main { padding-top: 0; } .chat, .chat-empty { max-width: 780px; ma
 @media (max-width: 600px) { .chat-head { flex-wrap: wrap; } .chat-t { flex-basis: 100%; } }
 .ch-topics { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; } .ch-topics small { color: var(--dim); } .chat-t p a { color: inherit; }
 .cs-i small { display: block; font-size: 12px; font-weight: 400; color: var(--dim); }
+#chatImport ul.help { margin: 0 0 14px; padding-left: 20px; color: var(--dim); font-size: 14px; }

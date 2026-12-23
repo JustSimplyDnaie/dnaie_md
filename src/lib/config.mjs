@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const VERSION = '2026.12.40';
+export const VERSION = '2026.12.41';
 export const HOME = os.homedir();
 // NOTES_ROOT is set by app/launcher.mjs (the downloadable layout keeps data next to the app).
 export const ROOT = process.env.NOTES_ROOT || '';
@@ -36,7 +36,7 @@ export const DEFAULTS = {
 	uploads: { maxBytes: 10 * 1024 * 1024, folder: 'Attachments' },
 	// Storage limit for the notes folder (bytes, history included; 0 = none). The hosted service sets it.
 	quotaBytes: 0,
-	// ChatGPT imports (Settings): they don't count towards quotaBytes. maxBytes = their own limit (0 = none);
+	// ChatGPT and Claude imports (Settings): they don't count towards quotaBytes. maxBytes = their own limit (0 = none);
 	// reserveBytes = free disk space an import must leave.
 	imports: { maxBytes: 0, reserveBytes: 1024 ** 3 },
 	// The account that owns this install (set when setup finishes). It is always an editor.
